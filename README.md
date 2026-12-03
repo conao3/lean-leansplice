@@ -24,6 +24,8 @@
 Leansplice is a dependency-free Lean 4 library and CLI for parsing, rendering,
 generating, and strictly applying unified diffs to a single UTF-8 text file.
 
+The name pairs `lean` with `splice`, from splicing and applying unified diffs.
+
 ## Try the CLI
 
 With Nix:
