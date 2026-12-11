@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-ulimit -s 65536
+ulimit -S -s 65536 2>/dev/null || ulimit -S -s "$(ulimit -H -s)"
 
 splice="$(pwd)/.lake/build/bin/leansplice"
 work="$(mktemp -d)"
