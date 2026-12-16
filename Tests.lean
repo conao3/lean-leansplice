@@ -51,6 +51,24 @@ def main : IO Unit := do
     (← unwrap (apply modeChange "old\n")) "new\n"
   check "render omits mode changes" (render modeChange) (gitHeader ++ index ++ replacement)
   malformed "mode-only patch" (gitHeader ++ modes)
+  let emptyCreation := gitHeader ++ "new file mode 100644\nindex 0000000..e69de29b\n"
+  let emptyDeletion := gitHeader ++ "deleted file mode 100755\nindex 473a0f4..0000000\n"
+  for (name, text) in [("empty creation", emptyCreation), ("empty deletion", emptyDeletion)] do
+    let emptyPatch ← unwrap (parse text)
+    check s!"{name} preserves Git metadata" (render emptyPatch) text
+    check s!"{name} applies to empty text" (← unwrap (apply emptyPatch "")) ""
+    check s!"{name} passes a dry run" (← unwrap (Leansplice.check emptyPatch "")) ()
+    reject s!"{name} cannot discard existing text" (apply emptyPatch "\n")
+    reject s!"{name} dry run rejects existing text" (Leansplice.check emptyPatch "\n")
+  malformed "missing empty blob index" (gitHeader ++ "new file mode 100644\n")
+  malformed "wrong empty blob index"
+    (gitHeader ++ "new file mode 100644\nindex 0000000..3367afd\n")
+  malformed "nonzero missing object ID"
+    (gitHeader ++ "new file mode 100644\nindex 3367afd..e69de29\n")
+  malformed "empty symbolic link is not a regular file"
+    (gitHeader ++ "new file mode 120000\nindex 0000000..e69de29\n")
+  reject "a manually constructed hunkless patch still fails"
+    (apply (.file ⟨"a/file", "b/file", #[]⟩ #[]) "")
   reject "no relocation" (apply patch "other\nold\n")
   reject "wrong final LF" (apply patch "old")
   let context ← unwrap (parse (headers ++ "@@ -1,2 +1,2 @@\n first\n-x\n+y\n"))
@@ -65,6 +83,11 @@ def main : IO Unit := do
   reject "strict target coordinate" (apply wrongNew "x\n")
   let overlap ← unwrap (parse (headers ++ "@@ -1 +1 @@\n-x\n+y\n@@ -1 +1 @@\n-x\n+z\n"))
   reject "overlapping hunks" (apply overlap "x\n")
+  let outOfOrder ← unwrap (parse (headers ++ "@@ -3 +3 @@\n-z\n+w\n@@ -1 +1 @@\n-x\n+y\n"))
+  reject "out-of-order disjoint hunks" (apply outOfOrder "x\nmiddle\nz\n")
+  let outOfBounds ← unwrap (parse (headers ++ "@@ -3,0 +4 @@\n+tail\n"))
+  reject "insertion beyond the source" (apply outOfBounds "x\n")
+  reject "dry-run checks target coordinates" (Leansplice.check wrongNew "x\n")
   let insertion ← unwrap (parse (headers ++ "@@ -1,0 +2 @@\n+middle\n"))
   check "empty range after first line"
     (← unwrap (apply insertion "first\nlast\n")) "first\nmiddle\nlast\n"
@@ -105,6 +128,13 @@ def main : IO Unit := do
   malformed "multiple files" (replacement ++ replacement)
   malformed "missing final patch LF" (replacement.dropEnd 1).toString
   malformed "orphan marker" (replacement ++ marker ++ marker)
+  malformed "too many lines on one side" (headers ++ "@@ -1 +1,2 @@\n-x\n-extra\n+y\n+z\n")
+  malformed "only context" (headers ++ "@@ -1 +1 @@\n x\n")
+  malformed "closing delimiter without separating space"
+    (headers ++ "@@ -1 +1 @@title\n-x\n+y\n")
+  let crossedLF ← unwrap (parse (headers ++ "@@ -1 +1 @@\n-x\n+y\n" ++ marker ++
+    "@@ -2 +2 @@\n-z\n+w\n"))
+  reject "a later hunk cannot write after an unterminated line" (apply crossedLF "x\nz\n")
   malformed "old-side line after marker"
     (headers ++ "@@ -1,2 +1 @@\n-x\n" ++ marker ++ "-y\n+z\n")
   let examples := #["", "\n", "é", "é\n", "a\nb\n", "x\r\ny\r\n", "x\n\ny", "--- x\n+++ y\n"]
@@ -114,6 +144,7 @@ def main : IO Unit := do
       let reparsed ← unwrap (parse (render generated))
       check "parse/render round trip" reparsed generated
       check "diff/apply round trip" (← unwrap (apply reparsed source)) target
+      check "dry-run accepts generated patch" (← unwrap (Leansplice.check reparsed source)) ()
   let farApart := "same\n1\n2\n3\n4\n5\n6\n7\nsame\n"
   let target := "first\n1\n2\n3\n4\n5\n6\n7\nlast\n"
   let .file _ hunks := diff farApart target

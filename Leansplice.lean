@@ -155,7 +155,30 @@ private def parseHunks (lines : Array TextLine) (start : Nat) : Except Error (Ar
     hunks := hunks.push hunk
   return hunks
 
-/-- Parse an LF-delimited unified diff. File labels and Git's text prelude are opaque. -/
+private def emptyGitFileHeader? (prelude : Array String) : Option FileHeader := do
+  let [git, mode, index] := prelude.toList | none
+  if !git.startsWith "diff --git " then none else
+    let adding := mode == "new file mode 100644" || mode == "new file mode 100755"
+    let deleting := mode == "deleted file mode 100644" || mode == "deleted file mode 100755"
+    if !adding && !deleting then none else
+      let ["index", ids] := index.splitOn " " | none
+      let [oldId, newId] := ids.splitOn ".." | none
+      let (zero, blob) := if adding then (oldId, newId) else (newId, oldId)
+      -- Git omits file headers and hunks for an empty regular-file blob.
+      let sha1 := "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+      let sha256 := "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813"
+      let hashLength :=
+        if sha1.startsWith blob then sha1.length
+        else if sha256.startsWith blob then sha256.length else 0
+      if min zero.length blob.length < 4 || zero.length > hashLength ||
+          !zero.toList.all (· == '0') then
+        none
+      else
+        -- There are no ---/+++ labels to preserve; retain the original Git path line.
+        return if adding then ⟨"/dev/null", "b/file", prelude⟩
+          else ⟨"a/file", "/dev/null", prelude⟩
+
+/-- Parse an LF-delimited unified diff. Git's metadata is kept for rendering, not file I/O. -/
 def parse (patch : String) : Except Error Patch := do
   if patch.isEmpty then return .empty
   let lines := splitText patch
@@ -175,6 +198,9 @@ def parse (patch : String) : Except Error Patch := do
     if (lineAt i).startsWith "index " then
       prelude := prelude.push (lineAt i)
       i := i + 1
+  if i == lines.size then
+    if let some header := emptyGitFileHeader? prelude then
+      return .file header #[]
   let readLabel (index : Nat) (marker : String) : Except Error String := do
     let raw := lineAt index
     let label := ((raw.drop 4).takeWhile (· != '\t')).toString
@@ -197,6 +223,8 @@ def render : Patch → String
     let mut out := ""
     for line in header.prelude do
       out := (out ++ line).push '\n'
+    if hunks.isEmpty && emptyGitFileHeader? header.prelude == some header then
+      return out
     out := out ++ s!"--- {renderLabel header.oldFile}\n+++ {renderLabel header.newFile}\n"
     for hunk in hunks do
       out := out ++
@@ -239,20 +267,43 @@ private def applyHunks (hunks : Array Hunk) (input : Array TextLine) :
     throw (.apply hunks.size "output has a line after an unterminated line")
   return output ++ input.extract cursor input.size
 
-/-- Apply at the stated coordinates, checking every old-side line and its LF. -/
-def apply (patch : Patch) (source : String) : Except Error String := do
-  let .file header hunks := patch | return source
-  if hunks.isEmpty then throw (.apply 1 "expected at least one hunk")
+private def applyFile (header : FileHeader) (hunks : Array Hunk) (source : String) :
+    Except Error (Array TextLine) := do
+  if hunks.isEmpty && emptyGitFileHeader? header.prelude != some header then
+    throw (.apply 1 "expected at least one hunk")
   if header.oldFile == "/dev/null" && !source.isEmpty then
     throw (.apply 1 "a creation patch requires empty source text")
   let lines ← applyHunks hunks (splitText source)
   if header.newFile == "/dev/null" && !lines.isEmpty then
-    throw (.apply hunks.size "a deletion patch must produce empty text")
+    throw (.apply (max 1 hunks.size) "a deletion patch must produce empty text")
+  return lines
+
+private def joinText (lines : Array TextLine) : String := Id.run do
   let mut output := ""
   for line in lines do
     output := output ++ line.text
     if line.terminated then output := output.push '\n'
   return output
+
+/-- Check the same constraints as `apply`, without serializing the result. -/
+def check (patch : Patch) (source : String) : Except Error Unit :=
+  match patch with
+  | .empty => .ok ()
+  | .file header hunks => (applyFile header hunks source).map (fun _ => ())
+
+/-- Apply at the stated coordinates, checking every old-side line and its LF. -/
+def apply (patch : Patch) (source : String) : Except Error String :=
+  match patch with
+  | .empty => .ok source
+  | .file header hunks => (applyFile header hunks source).map joinText
+
+/-- A dry run succeeds or reports exactly the same error as a full application. -/
+theorem check_eq_apply_map (patch : Patch) (source : String) :
+    check patch source = (apply patch source).map (fun _ => ()) := by
+  cases patch with
+  | empty => rfl
+  | file header hunks =>
+    cases h : applyFile header hunks source <;> simp [check, apply, h, Except.map]
 
 private def diagonalY (x depth index : Nat) : Nat :=
   (Int.ofNat x + Int.ofNat depth - 2 * Int.ofNat index).toNat

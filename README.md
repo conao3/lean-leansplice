@@ -44,13 +44,26 @@ cd lean-leansplice
 lake build
 .lake/build/bin/leansplice diff old.txt new.txt > change.patch
 .lake/build/bin/leansplice apply change.patch old.txt > result.txt
+# Validate without printing the patched text
+.lake/build/bin/leansplice apply --check change.patch old.txt
+# Generate a patch with no context lines
+.lake/build/bin/leansplice diff -U 0 old.txt new.txt > change.patch
+# Read the patch from stdin
+.lake/build/bin/leansplice apply - old.txt < change.patch
 ```
 
 `apply` reads the named source file and prints the result without modifying it.
 If the patch is rejected, it prints a diagnostic to stderr and exits nonzero
-without printing partial output. Both commands exit nonzero on output errors.
-`diff` uses the labels `a/file` and `b/file`; it prints an empty patch when the
-inputs are identical.
+without printing partial output. `apply --check` performs the same validation but
+prints nothing on success. `diff` uses the labels `a/file` and `b/file` and
+defaults to three context lines. Use `-U N` to set a nonnegative context
+count. Git generally requires `git apply --unidiff-zero` for patches made
+with `-U 0`. Identical inputs produce an empty patch.
+
+Use `-` for one stdin input per command. Use `--` before filenames starting
+with a dash, or `./-` for a literal file named `-`. `--help` prints the
+command syntax. Exit status is 0 on success, 1 on patch or I/O errors
+(including output errors), and 2 for invalid arguments.
 
 ## Lean API
 
@@ -77,8 +90,10 @@ def result : Except Leansplice.Error String := do
 ```
 
 `Leansplice.diff` accepts optional `oldFile`, `newFile`, and `context`
-arguments. Use nonempty labels without LF or tabs. The default context is three lines,
-and nearby edits share a hunk.
+arguments. Use nonempty labels without LF or tabs, and reserve `/dev/null` for
+a missing file side. The default context is three lines, and nearby edits
+share a hunk. Use `Leansplice.check patch source` to validate the same
+constraints as `apply` without building the final output string.
 
 ## Supported patches
 
@@ -91,9 +106,13 @@ and nearby edits share a hunk.
   coordinates, all context and removal lines, and their LF status; it never
   relocates a hunk. Bare empty lines within a hunk count as blank context.
   Text outside the hunks is copied as-is.
-- The patch uses LF separators. CRs in file content and Git's
-  `\ No newline at end of file` markers are preserved. An empty patch is a
-  no-op; Git creation and deletion patches are applied to and from empty text.
+- Patch headers and markers use LF separators; CRs in file content are kept
+  verbatim. Git's `\ No newline at end of file` markers are preserved. An empty
+  patch is a no-op. Creation and deletion patches apply to and from empty
+  text, including Git's header-only regular-file patches for an empty blob.
+  That header-only form requires empty source text and keeps the Git prelude
+  for rendering; the API uses placeholder labels on the side with no explicit
+  file header.
 - Binary, multi-file, rename, and mode-only patches are out of scope. There is
   no fuzz matching, three-way merge, or file writing in the library.
 
@@ -104,10 +123,10 @@ nix develop --command make check
 nix build
 ```
 
-With elan and Git on your PATH, `make check` also runs directly. It runs
-`lake build`, `lake test` (golden and round-trip tests), and a differential
-test that applies Git-generated patches with leansplice, then applies
-leansplice-generated patches with `git apply`.
+With elan and a Git version that supports SHA-256 repositories on your PATH,
+`make check` also runs directly. It builds with Lake, runs `make audit` to
+check for proof placeholders and treat Lean warnings as errors, runs
+`lake test`, and tests interoperability with `git diff` and `git apply`.
 
 ## Diff benchmark
 
