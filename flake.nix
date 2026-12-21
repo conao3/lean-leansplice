@@ -26,11 +26,11 @@
             {
               x86_64-linux = {
                 platform = "linux";
-                sha256 = "2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb";
+                sha256 = "dd354d8f12414de3ca9c53290c70c38f4272bd6d6c9b659da24fd3438873bea1";
               };
               aarch64-darwin = {
                 platform = "darwin_aarch64";
-                sha256 = "49acada8749ad1343eff1224a3d2510ac61ed53363d37b5e738e8c587e7deabd";
+                sha256 = "0df6123af7fc756bd9f5688afebf700f1bf6412d997e581b27e341afb45c8a75";
               };
             }
             .${system};
