@@ -10,10 +10,15 @@ permissions:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: cachix/install-nix-action@v32.1.1
+      - run: nix fmt -- --ci
       - run: nix develop --command make check
       - run: nix build
