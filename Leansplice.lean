@@ -106,11 +106,17 @@ private def validateHunk (hunk : Hunk) : Except String Unit := do
     throw "a nonempty range must start at line 1 or later"
   unless changed do throw "hunk contains no changes"
 
+private def parseAsciiNat? (token : String) : Option Nat :=
+  if !token.isEmpty && token.toList.all (fun c => '0' ≤ c && c ≤ '9') then
+    token.toNat?
+  else
+    none
+
 private def parseRange (sign : String) (token : String) : Option LineRange := do
   if !token.startsWith sign then none else
     match (token.drop 1).toString.splitOn "," with
-    | [start] => return ⟨← start.toNat?, 1⟩
-    | [start, count] => return ⟨← start.toNat?, ← count.toNat?⟩
+    | [start] => return ⟨← parseAsciiNat? start, 1⟩
+    | [start, count] => return ⟨← parseAsciiNat? start, ← parseAsciiNat? count⟩
     | _ => none
 
 private def parseHunkHeader (text : String) : Option Hunk := do
@@ -123,14 +129,56 @@ private def parseHunkHeader (text : String) : Option Hunk := do
   else
     return ⟨← parseRange "-" oldToken, ← parseRange "+" newToken, sectionHeader, #[]⟩
 
-private def parseHunks (lines : Array TextLine) (start : Nat) : Except Error (Array Hunk) := do
+private def ensureNoCR (lineNum : Nat) (raw : String) : Except Error Unit := do
+  if raw.contains '\r' then
+    throw (.parse lineNum "patch headers and markers must use LF line endings")
+
+private def isRegularGitMode (mode : String) : Bool :=
+  mode == "100644" || mode == "100755"
+
+private def isHexToken (token : String) : Bool :=
+  !token.isEmpty && token.toList.all (fun c =>
+    ('0' ≤ c && c ≤ '9') || ('a' ≤ c && c ≤ 'f') || ('A' ≤ c && c ≤ 'F'))
+
+private def validateGitIndexLine (line : String) : Except String Unit := do
+  let validateIds (ids : String) : Except String Unit := do
+    match ids.splitOn ".." with
+    | [oldId, newId] =>
+      unless isHexToken oldId && isHexToken newId do
+        throw "malformed Git index header"
+    | _ => throw "malformed Git index header"
+  match line.splitOn " " with
+  | ["index", ids] => validateIds ids
+  | ["index", ids, mode] =>
+    validateIds ids
+    unless isRegularGitMode mode do
+      throw "unsupported Git file mode"
+  | _ => throw "malformed Git index header"
+
+private def hasGitDiffPaths (git : String) : Bool :=
+  !git.contains '\n' && !git.contains '\r' &&
+    git.startsWith "diff --git " &&
+    (((git.drop 11).toString.splitOn " ").filter (!·.isEmpty)).length ≥ 2
+
+private def parseHunks (lines : Array TextLine) (start : Nat)
+    (oldFile newFile : String) : Except Error (Array Hunk) := do
   let mut hunks := #[]
   let mut i := start
   while i < lines.size do
     let headerLine := i + 1
     let raw := lines[i]!.text
+    ensureNoCR headerLine raw
     let some hunk := if raw.startsWith "@@ " then parseHunkHeader raw else none
-      | throw (.parse headerLine "expected a unified hunk header")
+      | if raw.startsWith "diff --git " || (!hunks.isEmpty && raw.startsWith "--- ") then
+          throw (.parse headerLine "multi-file patches are not supported")
+        else if raw == "GIT binary patch" || raw.startsWith "Binary files " then
+          throw (.parse headerLine "binary patches are not supported")
+        else if raw == "-- " then
+          throw (.parse headerLine "git format-patch trailers are not supported")
+        else if raw.startsWith "\\" then
+          throw (.parse headerLine "unexpected no-newline marker")
+        else
+          throw (.parse headerLine "expected a unified hunk header")
     i := i + 1
     let mut edits := #[]
     let mut oldCount := 0
@@ -141,23 +189,34 @@ private def parseHunks (lines : Array TextLine) (start : Nat) : Except Error (Ar
         | none | some ' ' => pure .context
         | some '-' => pure .remove
         | some '+' => pure .add
-        | _ => throw (.parse (i + 1) "expected a context, removal, or addition line")
+        | _ =>
+          if raw.contains '\r' then
+            throw (.parse (i + 1) "patch headers and markers must use LF line endings")
+          else
+            throw (.parse (i + 1) "expected a context, removal, or addition line")
       oldCount := oldCount + (if kind.old then 1 else 0)
       newCount := newCount + (if kind.new then 1 else 0)
       if oldCount > hunk.oldRange.count || newCount > hunk.newRange.count then
         throw (.parse (i + 1) "hunk body exceeds its line counts")
       i := i + 1
+      if i < lines.size && lines[i]!.text.startsWith "\\" then
+        ensureNoCR (i + 1) lines[i]!.text
       let marked := i < lines.size && lines[i]!.text == noNewline
       edits := edits.push ⟨kind, ⟨(raw.drop 1).toString, !marked⟩⟩
       if marked then i := i + 1
     let hunk := { hunk with edits }
     (validateHunk hunk).mapError (.parse headerLine)
+    if oldFile == "/dev/null" && hunk.oldRange != ⟨0, 0⟩ then
+      throw (.parse headerLine "creation patch hunk must have old range 0,0")
+    if newFile == "/dev/null" && hunk.newRange != ⟨0, 0⟩ then
+      throw (.parse headerLine "deletion patch hunk must have new range 0,0")
     hunks := hunks.push hunk
   return hunks
 
-private def emptyGitFileHeader? (prelude : Array String) : Option FileHeader := do
+private def emptyGitPatchAdding? (prelude : Array String) : Option Bool := do
   let [git, mode, index] := prelude.toList | none
-  if !git.startsWith "diff --git " then none else
+  if prelude.any (fun line => line.contains '\n' || line.contains '\r') then none else
+  if !hasGitDiffPaths git then none else
     let adding := mode == "new file mode 100644" || mode == "new file mode 100755"
     let deleting := mode == "deleted file mode 100644" || mode == "deleted file mode 100755"
     if !adding && !deleting then none else
@@ -170,13 +229,27 @@ private def emptyGitFileHeader? (prelude : Array String) : Option FileHeader := 
       let hashLength :=
         if sha1.startsWith blob then sha1.length
         else if sha256.startsWith blob then sha256.length else 0
-      if min zero.length blob.length < 4 || zero.length > hashLength ||
-          !zero.toList.all (· == '0') then
+      if min zero.length blob.length < 4 || zero.length > blob.length ||
+          zero.length > hashLength || !zero.toList.all (· == '0') then
         none
       else
-        -- There are no ---/+++ labels to preserve; retain the original Git path line.
-        return if adding then ⟨"/dev/null", "b/file", prelude⟩
-          else ⟨"a/file", "/dev/null", prelude⟩
+        return adding
+
+private def emptyGitFileHeader? (prelude : Array String) : Option FileHeader := do
+  let adding ← emptyGitPatchAdding? prelude
+  -- There are no ---/+++ labels to preserve; retain the original Git path line.
+  return if adding then ⟨"/dev/null", "b/file", prelude⟩
+    else ⟨"a/file", "/dev/null", prelude⟩
+
+private def isValidLabel (label : String) : Bool :=
+  !label.isEmpty && !label.contains '\n' && !label.contains '\r' && !label.contains '\t'
+
+private def isEmptyGitPatch (header : FileHeader) : Bool :=
+  isValidLabel header.oldFile && isValidLabel header.newFile &&
+    match emptyGitPatchAdding? header.prelude with
+    | some true => header.oldFile == "/dev/null" && header.newFile != "/dev/null"
+    | some false => header.newFile == "/dev/null" && header.oldFile != "/dev/null"
+    | none => false
 
 /-- Parse an LF-delimited unified diff. Git's metadata is kept for rendering, not file I/O. -/
 def parse (patch : String) : Except Error Patch := do
@@ -187,30 +260,86 @@ def parse (patch : String) : Except Error Patch := do
   let lineAt (index : Nat) : String := (lines[index]?.map (·.text)).getD ""
   let mut i := 0
   let mut prelude := #[]
+  let mut hadModeChange := false
+  ensureNoCR 1 lines[0]!.text
+  if lines[0]!.text.startsWith "From " then
+    throw (.parse 1 "git format-patch headers are not supported")
+  if lines[0]!.text == "GIT binary patch" || lines[0]!.text.startsWith "Binary files " then
+    throw (.parse 1 "binary patches are not supported")
   if lines[0]!.text.startsWith "diff --git " then
+    unless hasGitDiffPaths lines[0]!.text do
+      throw (.parse 1 "malformed diff --git header")
     prelude := prelude.push lines[0]!.text
     i := i + 1
-    if (lineAt i).startsWith "new file mode " || (lineAt i).startsWith "deleted file mode " then
+    if i < lines.size then ensureNoCR (i + 1) (lineAt i)
+    if (lineAt i).startsWith "new file mode " then
+      unless isRegularGitMode ((lineAt i).drop 14).toString do
+        throw (.parse (i + 1) "unsupported Git file mode")
       prelude := prelude.push (lineAt i)
       i := i + 1
-    else if (lineAt i).startsWith "old mode " && (lineAt (i + 1)).startsWith "new mode " then
+    else if (lineAt i).startsWith "deleted file mode " then
+      unless isRegularGitMode ((lineAt i).drop 18).toString do
+        throw (.parse (i + 1) "unsupported Git file mode")
+      prelude := prelude.push (lineAt i)
+      i := i + 1
+    else if (lineAt i).startsWith "old mode " then
+      unless isRegularGitMode ((lineAt i).drop 9).toString do
+        throw (.parse (i + 1) "unsupported Git file mode")
+      if i + 1 >= lines.size then
+        throw (.parse lines.size "expected new mode after old mode")
+      ensureNoCR (i + 2) (lineAt (i + 1))
+      unless (lineAt (i + 1)).startsWith "new mode " do
+        throw (.parse (i + 2) "expected new mode after old mode")
+      unless isRegularGitMode ((lineAt (i + 1)).drop 9).toString do
+        throw (.parse (i + 2) "unsupported Git file mode")
+      hadModeChange := true
       i := i + 2
+    else if (lineAt i).startsWith "new mode " then
+      throw (.parse (i + 1) "unexpected new mode without old mode")
+    if i < lines.size then ensureNoCR (i + 1) (lineAt i)
     if (lineAt i).startsWith "index " then
+      (validateGitIndexLine (lineAt i)).mapError (.parse (i + 1))
       prelude := prelude.push (lineAt i)
       i := i + 1
   if i == lines.size then
     if let some header := emptyGitFileHeader? prelude then
       return .file header #[]
+    if hadModeChange then
+      throw (.parse lines.size "mode-only patches are not supported")
+    if prelude.size == 3 then
+      throw (.parse lines.size "header-only Git patch must add or delete an empty blob")
+  if i < lines.size then
+    let next := lineAt i
+    ensureNoCR (i + 1) next
+    if next == "GIT binary patch" || next.startsWith "Binary files " then
+      throw (.parse (i + 1) "binary patches are not supported")
+    if next.startsWith "similarity index " || next.startsWith "dissimilarity index " ||
+        next.startsWith "rename from " || next.startsWith "rename to " ||
+        next.startsWith "copy from " || next.startsWith "copy to " then
+      throw (.parse (i + 1) "rename and copy patches are not supported")
+    if next.startsWith "Subproject commit " then
+      throw (.parse (i + 1) "submodule patches are not supported")
   let readLabel (index : Nat) (marker : String) : Except Error String := do
+    let errLine := min (index + 1) lines.size
+    if index < lines.size then
+      ensureNoCR (index + 1) (lineAt index)
     let raw := lineAt index
     let label := ((raw.drop 4).takeWhile (· != '\t')).toString
     if !raw.startsWith marker || label.isEmpty then
-      throw (.parse (index + 1) s!"expected a {marker.trimAscii.toString} file header")
+      throw (.parse errLine s!"expected a {marker.trimAscii.toString} file header")
     return label
   let oldFile ← readLabel i "--- "
   let newFile ← readLabel (i + 1) "+++ "
-  let hunks ← parseHunks lines (i + 2)
-  if hunks.isEmpty then throw (.parse (i + 3) "expected at least one hunk")
+  if oldFile == "/dev/null" && newFile == "/dev/null" then
+    throw (.parse (i + 2) "old and new file headers cannot both be /dev/null")
+  if prelude.any (·.startsWith "new file mode ") &&
+      (oldFile != "/dev/null" || newFile == "/dev/null") then
+    throw (.parse (i + 1) "new file mode requires --- /dev/null and a target file header")
+  if prelude.any (·.startsWith "deleted file mode ") &&
+      (newFile != "/dev/null" || oldFile == "/dev/null") then
+    throw (.parse (i + 2) "deleted file mode requires +++ /dev/null and a source file header")
+  let hunks ← parseHunks lines (i + 2) oldFile newFile
+  if hunks.isEmpty then throw (.parse lines.size "expected at least one hunk")
   return .file ⟨oldFile, newFile, prelude⟩ hunks
 
 private def renderLabel (label : String) : String :=
@@ -223,7 +352,7 @@ def render : Patch → String
     let mut out := ""
     for line in header.prelude do
       out := (out ++ line).push '\n'
-    if hunks.isEmpty && emptyGitFileHeader? header.prelude == some header then
+    if hunks.isEmpty && isEmptyGitPatch header then
       return out
     out := out ++ s!"--- {renderLabel header.oldFile}\n+++ {renderLabel header.newFile}\n"
     for hunk in hunks do
@@ -269,8 +398,21 @@ private def applyHunks (hunks : Array Hunk) (input : Array TextLine) :
 
 private def applyFile (header : FileHeader) (hunks : Array Hunk) (source : String) :
     Except Error (Array TextLine) := do
-  if hunks.isEmpty && emptyGitFileHeader? header.prelude != some header then
+  if hunks.isEmpty && !isEmptyGitPatch header then
     throw (.apply 1 "expected at least one hunk")
+  if header.oldFile == "/dev/null" && header.newFile == "/dev/null" then
+    throw (.apply 1 "old and new file headers cannot both be /dev/null")
+  if header.prelude.any (·.startsWith "new file mode ") &&
+      (header.oldFile != "/dev/null" || header.newFile == "/dev/null") then
+    throw (.apply 1 "new file mode requires --- /dev/null and a target file header")
+  if header.prelude.any (·.startsWith "deleted file mode ") &&
+      (header.newFile != "/dev/null" || header.oldFile == "/dev/null") then
+    throw (.apply 1 "deleted file mode requires +++ /dev/null and a source file header")
+  for h in [:hunks.size] do
+    if header.oldFile == "/dev/null" && hunks[h]!.oldRange != ⟨0, 0⟩ then
+      throw (.apply (h + 1) "creation patch hunk must have old range 0,0")
+    if header.newFile == "/dev/null" && hunks[h]!.newRange != ⟨0, 0⟩ then
+      throw (.apply (h + 1) "deletion patch hunk must have new range 0,0")
   if header.oldFile == "/dev/null" && !source.isEmpty then
     throw (.apply 1 "a creation patch requires empty source text")
   let lines ← applyHunks hunks (splitText source)

@@ -24,6 +24,12 @@ where
       throw "at most one input can be read from stdin"
     return (first, second)
 
+private def parseAsciiNat? (token : String) : Option Nat :=
+  if !token.isEmpty && token.toList.all (fun c => '0' ≤ c && c ≤ '9') then
+    token.toNat?
+  else
+    none
+
 private def parseArgs : List String → Except String Command
   | ["--help"] | ["-h"] => pure .help
   | "apply" :: args => do
@@ -35,7 +41,7 @@ private def parseArgs : List String → Except String Command
   | "diff" :: args => do
     let (context, operands) ← match args with
       | "-U" :: value :: rest => do
-        let some count := value.toNat?
+        let some count := parseAsciiNat? value
           | throw "-U expects a nonnegative integer"
         pure (count, rest)
       | ["-U"] => throw "-U expects a nonnegative integer"
