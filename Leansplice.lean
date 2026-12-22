@@ -82,6 +82,9 @@ private def splitText (text : String) : Array TextLine := Id.run do
   return if last.isEmpty then lines else lines.push ⟨last, false⟩
 
 private def validateHunk (hunk : Hunk) : Except String Unit := do
+  if (!hunk.sectionHeader.isEmpty && !hunk.sectionHeader.startsWith " ") ||
+      hunk.sectionHeader.contains '\n' || hunk.sectionHeader.contains '\r' then
+    throw "invalid hunk section header"
   let mut oldCount := 0
   let mut newCount := 0
   let mut oldEnded := false
@@ -364,6 +367,73 @@ def render : Patch → String
           out := (out ++ noNewline).push '\n'
     return out
 
+private def isGitFileModeHeader (line : String) : Bool :=
+  (line.startsWith "new file mode " && isRegularGitMode ((line.drop 14).toString)) ||
+  (line.startsWith "deleted file mode " && isRegularGitMode ((line.drop 18).toString))
+
+private def validatePrelude (prelude : Array String) : Except String Unit := do
+  for line in prelude do
+    if line.contains '\n' || line.contains '\r' then
+      throw "patch prelude lines cannot contain LF or CR"
+  match prelude.toList with
+  | [] => pure ()
+  | [git] =>
+    unless hasGitDiffPaths git do throw "malformed diff --git header"
+  | [git, second] =>
+    unless hasGitDiffPaths git do throw "malformed diff --git header"
+    if second.startsWith "index " then
+      validateGitIndexLine second
+    else unless isGitFileModeHeader second do
+      throw "invalid Git prelude line"
+  | [git, mode, index] =>
+    unless hasGitDiffPaths git do throw "malformed diff --git header"
+    unless isGitFileModeHeader mode do throw "unsupported Git file mode"
+    validateGitIndexLine index
+  | _ => throw "invalid Git prelude"
+
+private def validateFilePatch (header : FileHeader) (hunks : Array Hunk) :
+    Except Error Unit := do
+  unless isValidLabel header.oldFile && isValidLabel header.newFile do
+    throw (.apply 1 "file header labels must be nonempty and contain no LF, CR, or tab")
+  if header.oldFile == "/dev/null" && header.newFile == "/dev/null" then
+    throw (.apply 1 "old and new file headers cannot both be /dev/null")
+  (validatePrelude header.prelude).mapError (Error.apply 1)
+  if header.prelude.any (·.startsWith "new file mode ") &&
+      (header.oldFile != "/dev/null" || header.newFile == "/dev/null") then
+    throw (.apply 1 "new file mode requires --- /dev/null and a target file header")
+  if header.prelude.any (·.startsWith "deleted file mode ") &&
+      (header.newFile != "/dev/null" || header.oldFile == "/dev/null") then
+    throw (.apply 1 "deleted file mode requires +++ /dev/null and a source file header")
+  if hunks.isEmpty then
+    unless isEmptyGitPatch header do
+      throw (.apply 1 "expected at least one hunk")
+  for h in [:hunks.size] do
+    let fail := Error.apply (h + 1)
+    let hunk := hunks[h]!
+    (validateHunk hunk).mapError fail
+    if header.oldFile == "/dev/null" && hunk.oldRange != ⟨0, 0⟩ then
+      throw (fail "creation patch hunk must have old range 0,0")
+    if header.newFile == "/dev/null" && hunk.newRange != ⟨0, 0⟩ then
+      throw (fail "deletion patch hunk must have new range 0,0")
+
+/-- Validate structural invariants of a constructed or parsed patch. -/
+def Patch.validate : Patch → Except Error Unit
+  | .empty => .ok ()
+  | .file header hunks => validateFilePatch header hunks
+
+private def stripTrailingCR (text : String) : String :=
+  if text.endsWith "\r" then (text.dropEnd 1).toString else text
+
+private def lineMismatchMessage (lineNum : Nat) (actual expected : TextLine) : String :=
+  let base := s!"source line {lineNum} does not match"
+  if actual.text == expected.text then
+    s!"{base} (differs only in final newline)"
+  else if actual.terminated == expected.terminated &&
+      stripTrailingCR actual.text == stripTrailingCR expected.text then
+    s!"{base} (differs only in trailing CR)"
+  else
+    base
+
 private def applyHunks (hunks : Array Hunk) (input : Array TextLine) :
     Except Error (Array TextLine) := do
   let mut cursor := 0
@@ -373,11 +443,17 @@ private def applyHunks (hunks : Array Hunk) (input : Array TextLine) :
     let hunk := hunks[h]!
     (validateHunk hunk).mapError fail
     let oldOffset := hunk.oldRange.offset
-    if oldOffset < cursor || oldOffset + hunk.oldRange.count > input.size then
-      throw (fail "old range is out of bounds or overlaps an earlier hunk")
+    if oldOffset < cursor then
+      throw (fail
+        s!"old range is out of bounds or overlaps an earlier hunk (offset {oldOffset} precedes cursor {cursor})")
+    if oldOffset + hunk.oldRange.count > input.size then
+      throw (fail
+        s!"old range is out of bounds or overlaps an earlier hunk (end {oldOffset + hunk.oldRange.count} exceeds source length {input.size})")
     let gap := oldOffset - cursor
-    if hunk.newRange.offset != output.size + gap then
-      throw (fail "new range does not match the output line number")
+    let expectedNewOffset := output.size + gap
+    if hunk.newRange.offset != expectedNewOffset then
+      throw (fail
+        s!"new range does not match the output line number (expected offset {expectedNewOffset}, got {hunk.newRange.offset})")
     for i in [cursor:oldOffset] do
       if (output.back?.map (! ·.terminated)).getD false then
         throw (fail "output has a line after an unterminated line")
@@ -385,34 +461,22 @@ private def applyHunks (hunks : Array Hunk) (input : Array TextLine) :
     cursor := oldOffset
     for edit in hunk.edits do
       if edit.kind.old then
-        if input[cursor]! != edit.line then
-          throw (fail s!"source line {cursor + 1} does not match")
+        let actual := input[cursor]!
+        if actual != edit.line then
+          throw (fail (lineMismatchMessage (cursor + 1) actual edit.line))
         cursor := cursor + 1
       if edit.kind.new then
         if (output.back?.map (! ·.terminated)).getD false then
           throw (fail "output has a line after an unterminated line")
         output := output.push edit.line
   if cursor < input.size && (output.back?.map (! ·.terminated)).getD false then
-    throw (.apply hunks.size "output has a line after an unterminated line")
+    throw (.apply hunks.size
+      s!"output has a line after an unterminated line ({input.size - cursor} trailing source lines remain)")
   return output ++ input.extract cursor input.size
 
 private def applyFile (header : FileHeader) (hunks : Array Hunk) (source : String) :
     Except Error (Array TextLine) := do
-  if hunks.isEmpty && !isEmptyGitPatch header then
-    throw (.apply 1 "expected at least one hunk")
-  if header.oldFile == "/dev/null" && header.newFile == "/dev/null" then
-    throw (.apply 1 "old and new file headers cannot both be /dev/null")
-  if header.prelude.any (·.startsWith "new file mode ") &&
-      (header.oldFile != "/dev/null" || header.newFile == "/dev/null") then
-    throw (.apply 1 "new file mode requires --- /dev/null and a target file header")
-  if header.prelude.any (·.startsWith "deleted file mode ") &&
-      (header.newFile != "/dev/null" || header.oldFile == "/dev/null") then
-    throw (.apply 1 "deleted file mode requires +++ /dev/null and a source file header")
-  for h in [:hunks.size] do
-    if header.oldFile == "/dev/null" && hunks[h]!.oldRange != ⟨0, 0⟩ then
-      throw (.apply (h + 1) "creation patch hunk must have old range 0,0")
-    if header.newFile == "/dev/null" && hunks[h]!.newRange != ⟨0, 0⟩ then
-      throw (.apply (h + 1) "deletion patch hunk must have new range 0,0")
+  validateFilePatch header hunks
   if header.oldFile == "/dev/null" && !source.isEmpty then
     throw (.apply 1 "a creation patch requires empty source text")
   let lines ← applyHunks hunks (splitText source)
