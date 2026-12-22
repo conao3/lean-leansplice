@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
-ulimit -S -s 65536 2>/dev/null || ulimit -S -s "$(ulimit -H -s)"
 
 export LC_ALL=C GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 splice="$(pwd)/.lake/build/bin/leansplice"
+if [[ ! -x "$splice" ]]; then
+  printf 'Executable not found: %s (run lake build first)\n' "$splice" >&2
+  exit 2
+fi
+
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 cd "$work"
@@ -22,8 +26,20 @@ check() {
   printf '%s' "$old" > file
   printf '%s' "$new" > expected
 
-  git diff --no-index --no-ext-diff --no-color --text "${git_diff_args[@]}" -- file expected \
-    > git.patch || status=$?
+  git diff --no-index --no-ext-diff --no-color --text \
+    ${git_diff_args[@]+"${git_diff_args[@]}"} -- file expected > git.patch || status=$?
+  if [[ "$old" == "$new" ]]; then
+    if [[ "$status" != 0 ]]; then
+      printf 'git diff failed for identical %s: expected 0, got %s\n' "$name" "$status" >&2
+      exit 1
+    fi
+    test ! -s git.patch
+    "$splice" diff ${splice_diff_args[@]+"${splice_diff_args[@]}"} file expected > splice.patch
+    test ! -s splice.patch
+    "$splice" apply splice.patch file > result
+    cmp expected result
+    return
+  fi
   if [[ "$status" != 1 ]]; then
     printf 'git diff failed for %s: expected 1, got %s\n' "$name" "$status" >&2
     exit 1
@@ -33,8 +49,8 @@ check() {
   "$splice" apply --check git.patch file > result
   test ! -s result
 
-  "$splice" diff "${splice_diff_args[@]}" file expected > splice.patch
-  git apply "${git_apply_args[@]}" splice.patch
+  "$splice" diff ${splice_diff_args[@]+"${splice_diff_args[@]}"} file expected > splice.patch
+  git apply --whitespace=nowarn ${git_apply_args[@]+"${git_apply_args[@]}"} splice.patch
   cmp expected file
   printf 'Git interoperability: %s\n' "$name"
 }
@@ -55,6 +71,34 @@ check zero-context $'a\nremove\nb\nreplace\nc\nend\n' $'a\nb\nchanged\nc\nadd\ne
 check one-context $'a\nold\nb\nc\nd\ne\nlast\n' $'a\nnew\nb\nc\nd\ne\nfinal\n' 1
 check empty-source '' $'one\n'
 check empty-target $'one\n' ''
+
+alphabet=('alpha' '---' '' 'spaced line' $'with-cr\r' 'omega')
+seed=17
+gen_random_blob() {
+  local count="$1" i idx out=""
+  for ((i = 0; i < count; i++)); do
+    seed=$(( (1664525 * seed + 1013904223) % 4294967296 ))
+    idx=$(( (seed / 256) % ${#alphabet[@]} ))
+    out+="${alphabet[$idx]}"
+    if (( i + 1 < count || seed % 2 == 0 )); then
+      out+=$'\n'
+    fi
+  done
+  RANDOM_BLOB="$out"
+}
+
+for ((case_idx = 0; case_idx < 20; case_idx++)); do
+  seed=$(( (1664525 * seed + 1013904223) % 4294967296 ))
+  old_lines=$(( seed % 24 ))
+  gen_random_blob "$old_lines"
+  rand_old="$RANDOM_BLOB"
+  seed=$(( (1664525 * seed + 1013904223) % 4294967296 ))
+  new_lines=$(( seed % 24 ))
+  gen_random_blob "$new_lines"
+  rand_new="$RANDOM_BLOB"
+  ctx=$(( case_idx % 4 ))
+  check "random-$case_idx" "$rand_old" "$rand_new" "$ctx"
+done
 
 printf 'created\n' > expected
 status=0
@@ -127,6 +171,9 @@ cmp expected result
 "$splice" --help > result 2> diagnostic
 grep -q '^Usage: leansplice apply' result
 test ! -s diagnostic
+"$splice" -h > result 2> diagnostic
+grep -q '^Usage: leansplice apply' result
+test ! -s diagnostic
 expect_failure 2 'expected apply or diff'
 expect_failure 2 'expected exactly two inputs' apply --check file
 expect_failure 2 'unexpected option' apply --bogus file
@@ -134,6 +181,7 @@ expect_failure 2 'at most one input' apply - - </dev/null
 expect_failure 2 'at most one input' diff - -
 expect_failure 2 '-U expects a nonnegative integer' diff -U -1 file expected
 expect_failure 2 '-U expects a nonnegative integer' diff -U nope file expected
+expect_failure 2 '-U expects a nonnegative integer' diff -U 1_0 file expected
 expect_failure 2 '-U expects a nonnegative integer' diff -U
 expect_failure 1 'does not match' apply --check splice.patch expected
 expect_failure 1 'does not match' apply splice.patch expected
@@ -143,6 +191,37 @@ expect_failure 1 'patch line 1' apply malformed.patch file
 printf '\377' > invalid-utf8
 expect_failure 1 'non UTF-8' diff file - < invalid-utf8
 printf 'CLI checks: options, stdin, dry run, diagnostics and exit statuses\n'
+
+awk 'BEGIN { for (i = 0; i < 100000; i++) printf "line %d\n", i }' > large-old
+awk 'BEGIN {
+  for (i = 0; i < 100000; i++) {
+    if (i == 25000 || i == 50000 || i == 75000) printf "changed %d\n", i
+    else printf "line %d\n", i
+  }
+}' > large-new
+"$splice" diff large-old large-new > large.patch
+"$splice" apply large.patch large-old > large-result
+cmp large-new large-result
+printf 'Default stack check: 100k-line diff and apply\n'
+
+check_closed_pipe() {
+  local writer_status=0 diagnostic=""
+  {
+    "$splice" apply large.patch large-old 2>pipe-error || writer_status=$?
+    printf '%s\n' "$writer_status" > writer-status
+  } | head -c 1 >/dev/null || true
+  read -r writer_status < writer-status
+  if [[ "$writer_status" -eq 1 ]]; then
+    read -r diagnostic < pipe-error
+    [[ "$diagnostic" == leansplice:* ]]
+  elif [[ "$writer_status" -ne 141 ]]; then
+    printf 'Unexpected closed-pipe writer status: %s\n' "$writer_status" >&2
+    cat pipe-error >&2
+    exit 1
+  fi
+  printf 'CLI handles closed output pipe (status %s)\n' "$writer_status"
+}
+check_closed_pipe
 
 if [[ -c /dev/full ]]; then
   check_output_failure() {
@@ -157,4 +236,6 @@ if [[ -c /dev/full ]]; then
   check_output_failure diff file expected
   check_output_failure apply splice.patch file
   "$splice" apply --check splice.patch file >/dev/full
+else
+  printf 'SKIP: /dev/full stdout failure check (device unavailable)\n'
 fi
