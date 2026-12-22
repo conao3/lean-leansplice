@@ -3,7 +3,7 @@ import Leansplice
 private def usage : String :=
   "Usage: leansplice apply [--check] [--] PATCH FILE\n" ++
   "       leansplice diff [-U N] [--] OLD NEW\n" ++
-  "       leansplice --help\n" ++
+  "       leansplice --help | -h\n" ++
   "Use - to read one input from stdin. Use ./- for a file named -.\n"
 
 private inductive Command where

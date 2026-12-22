@@ -8,12 +8,14 @@ structure TextLine where
   terminated : Bool := true
   deriving Repr, BEq, Hashable, Inhabited
 
+/-- Operation kind for a single line within a unified diff hunk. -/
 inductive EditKind where
   | context
   | remove
   | add
   deriving Repr, BEq, Inhabited
 
+/-- A single context, removal, or addition line within a hunk. -/
 structure Edit where
   kind : EditKind
   line : TextLine
@@ -25,6 +27,7 @@ structure LineRange where
   count : Nat
   deriving Repr, BEq, Inhabited
 
+/-- A unified diff hunk. Nonempty `sectionHeader` strings start with a space and contain no CR or LF. -/
 structure Hunk where
   oldRange : LineRange
   newRange : LineRange
@@ -32,6 +35,7 @@ structure Hunk where
   edits : Array Edit
   deriving Repr, BEq, Inhabited
 
+/-- File labels and optional Git metadata lines. Labels contain no CR, LF, or tab; header-only empty-blob patches retain a three-line Git `prelude`. -/
 structure FileHeader where
   oldFile : String
   newFile : String
@@ -44,6 +48,7 @@ inductive Patch where
   | file (header : FileHeader) (hunks : Array Hunk)
   deriving Repr, BEq, Inhabited
 
+/-- A failure at a one-based patch line during parsing, or at a one-based hunk index during validation or application (`1` for file-level checks). -/
 inductive Error where
   | parse (line : Nat) (message : String)
   | apply (hunk : Nat) (message : String)
@@ -348,7 +353,7 @@ def parse (patch : String) : Except Error Patch := do
 private def renderLabel (label : String) : String :=
   if label.contains ' ' then label.push '\t' else label
 
-/-- Render a patch, using the short form for ranges of one line. -/
+/-- Render a validated patch, using the short form for ranges of one line. -/
 def render : Patch → String
   | .empty => ""
   | .file header hunks => Id.run do
@@ -416,7 +421,7 @@ private def validateFilePatch (header : FileHeader) (hunks : Array Hunk) :
     if header.newFile == "/dev/null" && hunk.newRange != ⟨0, 0⟩ then
       throw (fail "deletion patch hunk must have new range 0,0")
 
-/-- Validate structural invariants of a constructed or parsed patch. -/
+/-- Validate labels, Git metadata, section headers, hunk counts, and `/dev/null` invariants before rendering or applying a constructed patch. -/
 def Patch.validate : Patch → Except Error Unit
   | .empty => .ok ()
   | .file header hunks => validateFilePatch header hunks
