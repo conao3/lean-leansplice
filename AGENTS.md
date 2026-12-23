@@ -46,6 +46,7 @@
   - `nix build --no-link` builds the distributable package with `--wfail`, runs
     `lake test` in `checkPhase`, and runs `leansplice --help` in
     `installCheckPhase`.
-  - `.github/workflows/ci.yml` runs on both `ubuntu-latest` and `macos-latest`.
-    Pinned GitHub Action revisions are tracked in `.github/workflows/actions.lock`
-    (managed with `gh actions-lock`).
+  - `.github/workflows/ci.yml` runs on `ubuntu-latest` for pushes and pull
+    requests; `.github/workflows/ci-macos.yml` runs on `macos-latest` on schedule
+    and manual dispatch. Pinned GitHub Action revisions are tracked in
+    `.github/workflows/actions.lock` (managed with `gh actions-lock`).
