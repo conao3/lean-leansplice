@@ -6,7 +6,7 @@ namespace Leansplice
 structure TextLine where
   text : String
   terminated : Bool := true
-  deriving Repr, BEq, Hashable, Inhabited
+  deriving Repr, BEq, ReflBEq, LawfulBEq, Hashable, Inhabited
 
 /-- Operation kind for a single line within a unified diff hunk. -/
 inductive EditKind where
@@ -27,11 +27,11 @@ structure LineRange where
   count : Nat
   deriving Repr, BEq, Inhabited
 
-/-- A unified diff hunk. Nonempty `sectionHeader` strings start with a space and contain no CR or LF. -/
+/-- A unified diff hunk. `sectionHeader` is the text after the closing `@@` and its separating space, and contains no CR or LF. -/
 structure Hunk where
   oldRange : LineRange
   newRange : LineRange
-  sectionHeader : String := ""
+  sectionHeader : Option String := none
   edits : Array Edit
   deriving Repr, BEq, Inhabited
 
@@ -48,29 +48,52 @@ inductive Patch where
   | file (header : FileHeader) (hunks : Array Hunk)
   deriving Repr, BEq, Inhabited
 
-/-- A failure at a one-based patch line during parsing, or at a one-based hunk index during validation or application (`1` for file-level checks). -/
+/-- A failure at a one-based patch line during parsing, at a one-based hunk index during validation or application, or in the patch as a whole. -/
 inductive Error where
   | parse (line : Nat) (message : String)
   | apply (hunk : Nat) (message : String)
+  | file (message : String)
   deriving Repr, BEq, Inhabited
+
+/-- Whether a string can be a `---` or `+++` label: nonempty, without LF, CR, or tab. -/
+def isValidLabel (label : String) : Bool :=
+  label != "" && label.toList.all fun c => c != '\n' && c != '\r' && c != '\t'
+
+/-- A label that names a file: a valid header label other than `/dev/null`. A literal is checked at compile time: `{ value := "a/file" }`. -/
+structure FileLabel where
+  value : String
+  isNamed : (isValidLabel value && value != "/dev/null") = true := by decide
+  deriving Repr, DecidableEq
+
+/-- Check a label at run time. -/
+def FileLabel.ofString? (value : String) : Option FileLabel :=
+  if h : (isValidLabel value && value != "/dev/null") = true then some ⟨value, h⟩ else none
+
+instance : ToString FileLabel := ⟨FileLabel.value⟩
 
 instance : ToString Error where
   toString
     | .parse line message => s!"patch line {line}: {message}"
     | .apply hunk message => s!"hunk {hunk}: {message}"
+    | .file message => s!"patch: {message}"
 
-private def EditKind.old (kind : EditKind) : Bool := kind != .add
-private def EditKind.new (kind : EditKind) : Bool := kind != .remove
+/-- Whether a line of this kind belongs to the old text. -/
+def EditKind.old (kind : EditKind) : Bool := kind != .add
+
+/-- Whether a line of this kind belongs to the new text. -/
+def EditKind.new (kind : EditKind) : Bool := kind != .remove
 
 private def EditKind.prefix : EditKind → Char
   | .context => ' '
   | .remove => '-'
   | .add => '+'
 
-private def LineRange.offset (range : LineRange) : Nat :=
+/-- The number of lines before the range. -/
+def LineRange.offset (range : LineRange) : Nat :=
   if range.count == 0 then range.start else range.start - 1
 
-private def LineRange.atOffset (offset count : Nat) : LineRange :=
+/-- The range of `count` lines that follow the first `offset` lines. -/
+def LineRange.atOffset (offset count : Nat) : LineRange :=
   ⟨if count == 0 then offset else offset + 1, count⟩
 
 private def LineRange.render (range : LineRange) : String :=
@@ -78,41 +101,70 @@ private def LineRange.render (range : LineRange) : String :=
 
 private def noNewline : String := "\\ No newline at end of file"
 
-private def splitText (text : String) : Array TextLine := Id.run do
-  let parts := (text.splitOn "\n").toArray
-  let mut lines := #[]
-  for i in [:parts.size - 1] do
-    lines := lines.push ⟨parts[i]!, true⟩
-  let last := parts.back!
-  return if last.isEmpty then lines else lines.push ⟨last, false⟩
+namespace Internal
 
-private def validateHunk (hunk : Hunk) : Except String Unit := do
-  if (!hunk.sectionHeader.isEmpty && !hunk.sectionHeader.startsWith " ") ||
-      hunk.sectionHeader.contains '\n' || hunk.sectionHeader.contains '\r' then
+/-- Text lines for the pieces between LFs; the last piece has no LF of its own. -/
+def linesOfPieces (lines : Array TextLine) : List String → Array TextLine
+  | [] => lines
+  | [last] => if last == "" then lines else lines.push ⟨last, false⟩
+  | piece :: rest => linesOfPieces (lines.push ⟨piece, true⟩) rest
+
+/-- Split text after each LF. -/
+def splitText (text : String) : Array TextLine :=
+  linesOfPieces #[] ((text.split '\n').toList.map (·.copy))
+
+/-- Append one line and its LF, if it has one. -/
+def appendLine (output : String) (line : TextLine) : String :=
+  if line.terminated then (output ++ line.text).push '\n' else output ++ line.text
+
+/-- Concatenate lines; the inverse of `splitText`. -/
+def joinText (lines : Array TextLine) : String :=
+  lines.foldl appendLine ""
+
+/-- Whether another line can follow these lines: the last one, if any, has an LF. -/
+def canAppend (lines : Array TextLine) : Bool :=
+  lines.back?.all (·.terminated)
+
+/-- Line counts and line endings of the hunk body read so far. -/
+structure BodyState where
+  oldCount : Nat := 0
+  newCount : Nat := 0
+  oldEnded : Bool := false
+  newEnded : Bool := false
+  changed : Bool := false
+
+/-- Check one line of a hunk body and count it. -/
+def BodyState.add (state : BodyState) (edit : Edit) : Except String BodyState :=
+  if edit.line.text.contains '\n' || (!edit.line.terminated && edit.line.text == "") then
+    .error "invalid line content"
+  else if edit.kind.old && state.oldEnded then
+    .error "old-side line follows a no-newline marker"
+  else if edit.kind.new && state.newEnded then
+    .error "new-side line follows a no-newline marker"
+  else
+    .ok {
+      oldCount := if edit.kind.old then state.oldCount + 1 else state.oldCount
+      newCount := if edit.kind.new then state.newCount + 1 else state.newCount
+      oldEnded := if edit.kind.old then !edit.line.terminated else state.oldEnded
+      newEnded := if edit.kind.new then !edit.line.terminated else state.newEnded
+      changed := state.changed || edit.kind != .context
+    }
+
+/-- Check a hunk on its own: its section header, body, line counts, and ranges. -/
+def validateHunk (hunk : Hunk) : Except String Unit := do
+  if hunk.sectionHeader.any fun text => text.contains '\n' || text.contains '\r' then
     throw "invalid hunk section header"
-  let mut oldCount := 0
-  let mut newCount := 0
-  let mut oldEnded := false
-  let mut newEnded := false
-  let mut changed := false
-  for edit in hunk.edits do
-    if edit.line.text.contains '\n' || (!edit.line.terminated && edit.line.text.isEmpty) then
-      throw "invalid line content"
-    if edit.kind.old then
-      if oldEnded then throw "old-side line follows a no-newline marker"
-      oldCount := oldCount + 1
-      oldEnded := !edit.line.terminated
-    if edit.kind.new then
-      if newEnded then throw "new-side line follows a no-newline marker"
-      newCount := newCount + 1
-      newEnded := !edit.line.terminated
-    changed := changed || edit.kind != .context
-  if oldCount != hunk.oldRange.count || newCount != hunk.newRange.count then
+  let body ← hunk.edits.foldlM BodyState.add {}
+  if body.oldCount != hunk.oldRange.count || body.newCount != hunk.newRange.count then
     throw "hunk body does not match its line counts"
-  if (oldCount > 0 && hunk.oldRange.start == 0) ||
-     (newCount > 0 && hunk.newRange.start == 0) then
+  if (body.oldCount > 0 && hunk.oldRange.start == 0) ||
+     (body.newCount > 0 && hunk.newRange.start == 0) then
     throw "a nonempty range must start at line 1 or later"
-  unless changed do throw "hunk contains no changes"
+  unless body.changed do throw "hunk contains no changes"
+
+end Internal
+
+open Internal
 
 private def parseAsciiNat? (token : String) : Option Nat :=
   if !token.isEmpty && token.toList.all (fun c => '0' ≤ c && c ≤ '9') then
@@ -131,11 +183,11 @@ private def parseHunkHeader (text : String) : Option Hunk := do
   let oldToken :: newToken :: tail ← pure ((text.drop 3).toString.splitOn " ")
     | none
   let ending := String.intercalate " " tail
-  let sectionHeader := (ending.drop 2).toString
-  if !ending.startsWith "@@" || (!sectionHeader.isEmpty && !sectionHeader.startsWith " ") then
-    none
-  else
-    return ⟨← parseRange "-" oldToken, ← parseRange "+" newToken, sectionHeader, #[]⟩
+  let sectionHeader ←
+    if ending == "@@" then some none
+    else if ending.startsWith "@@ " then some (some (ending.drop 3).toString)
+    else none
+  return ⟨← parseRange "-" oldToken, ← parseRange "+" newToken, sectionHeader, #[]⟩
 
 private def ensureNoCR (lineNum : Nat) (raw : String) : Except Error Unit := do
   if raw.contains '\r' then
@@ -209,7 +261,8 @@ private def parseHunks (lines : Array TextLine) (start : Nat)
       i := i + 1
       if i < lines.size && lines[i]!.text.startsWith "\\" then
         ensureNoCR (i + 1) lines[i]!.text
-      let marked := i < lines.size && lines[i]!.text == noNewline
+      -- Git and GNU diff translate the words after the backslash and space.
+      let marked := i < lines.size && lines[i]!.text.startsWith "\\ "
       edits := edits.push ⟨kind, ⟨(raw.drop 1).toString, !marked⟩⟩
       if marked then i := i + 1
     let hunk := { hunk with edits }
@@ -249,10 +302,8 @@ private def emptyGitFileHeader? (prelude : Array String) : Option FileHeader := 
   return if adding then ⟨"/dev/null", "b/file", prelude⟩
     else ⟨"a/file", "/dev/null", prelude⟩
 
-private def isValidLabel (label : String) : Bool :=
-  !label.isEmpty && !label.contains '\n' && !label.contains '\r' && !label.contains '\t'
-
-private def isEmptyGitPatch (header : FileHeader) : Bool :=
+/-- Whether the headers describe a Git patch that adds or deletes an empty file without hunks. -/
+def Internal.isEmptyGitPatch (header : FileHeader) : Bool :=
   isValidLabel header.oldFile && isValidLabel header.newFile &&
     match emptyGitPatchAdding? header.prelude with
     | some true => header.oldFile == "/dev/null" && header.newFile != "/dev/null"
@@ -365,7 +416,7 @@ def render : Patch → String
     out := out ++ s!"--- {renderLabel header.oldFile}\n+++ {renderLabel header.newFile}\n"
     for hunk in hunks do
       out := out ++
-        s!"@@ -{hunk.oldRange.render} +{hunk.newRange.render} @@{hunk.sectionHeader}\n"
+        s!"@@ -{hunk.oldRange.render} +{hunk.newRange.render} @@{(hunk.sectionHeader.map (" " ++ ·)).getD ""}\n"
       for edit in hunk.edits do
         out := ((out.push edit.kind.prefix) ++ edit.line.text).push '\n'
         if !edit.line.terminated then
@@ -376,7 +427,8 @@ private def isGitFileModeHeader (line : String) : Bool :=
   (line.startsWith "new file mode " && isRegularGitMode ((line.drop 14).toString)) ||
   (line.startsWith "deleted file mode " && isRegularGitMode ((line.drop 18).toString))
 
-private def validatePrelude (prelude : Array String) : Except String Unit := do
+/-- Check the Git metadata lines before the file headers. -/
+def Internal.validatePrelude (prelude : Array String) : Except String Unit := do
   for line in prelude do
     if line.contains '\n' || line.contains '\r' then
       throw "patch prelude lines cannot contain LF or CR"
@@ -396,30 +448,44 @@ private def validatePrelude (prelude : Array String) : Except String Unit := do
     validateGitIndexLine index
   | _ => throw "invalid Git prelude"
 
-private def validateFilePatch (header : FileHeader) (hunks : Array Hunk) :
+/-- Check a hunk against the file headers. -/
+def Internal.validateFileHunk (header : FileHeader) (hunk : Hunk) : Except String Unit := do
+  validateHunk hunk
+  if header.oldFile == "/dev/null" && hunk.oldRange != ⟨0, 0⟩ then
+    throw "creation patch hunk must have old range 0,0"
+  if header.newFile == "/dev/null" && hunk.newRange != ⟨0, 0⟩ then
+    throw "deletion patch hunk must have new range 0,0"
+
+/-- Check hunks in order; `index` is the one-based number of the first one. -/
+def Internal.validateHunks (header : FileHeader) (index : Nat) :
+    List Hunk → Except Error Unit
+  | [] => .ok ()
+  | hunk :: rest =>
+    match validateFileHunk header hunk with
+    | .error message => .error (.apply index message)
+    | .ok () => validateHunks header (index + 1) rest
+
+/-- Check two header labels on their own. -/
+def Internal.validateLabels (oldFile newFile : String) : Except Error Unit := do
+  unless isValidLabel oldFile && isValidLabel newFile do
+    throw (.file "file header labels must be nonempty and contain no LF, CR, or tab")
+  if oldFile == "/dev/null" && newFile == "/dev/null" then
+    throw (.file "old and new file headers cannot both be /dev/null")
+
+/-- Check the file headers, the Git prelude, and every hunk. -/
+def Internal.validateFilePatch (header : FileHeader) (hunks : Array Hunk) :
     Except Error Unit := do
-  unless isValidLabel header.oldFile && isValidLabel header.newFile do
-    throw (.apply 1 "file header labels must be nonempty and contain no LF, CR, or tab")
-  if header.oldFile == "/dev/null" && header.newFile == "/dev/null" then
-    throw (.apply 1 "old and new file headers cannot both be /dev/null")
-  (validatePrelude header.prelude).mapError (Error.apply 1)
+  validateLabels header.oldFile header.newFile
+  (validatePrelude header.prelude).mapError Error.file
   if header.prelude.any (·.startsWith "new file mode ") &&
       (header.oldFile != "/dev/null" || header.newFile == "/dev/null") then
-    throw (.apply 1 "new file mode requires --- /dev/null and a target file header")
+    throw (.file "new file mode requires --- /dev/null and a target file header")
   if header.prelude.any (·.startsWith "deleted file mode ") &&
       (header.newFile != "/dev/null" || header.oldFile == "/dev/null") then
-    throw (.apply 1 "deleted file mode requires +++ /dev/null and a source file header")
-  if hunks.isEmpty then
-    unless isEmptyGitPatch header do
-      throw (.apply 1 "expected at least one hunk")
-  for h in [:hunks.size] do
-    let fail := Error.apply (h + 1)
-    let hunk := hunks[h]!
-    (validateHunk hunk).mapError fail
-    if header.oldFile == "/dev/null" && hunk.oldRange != ⟨0, 0⟩ then
-      throw (fail "creation patch hunk must have old range 0,0")
-    if header.newFile == "/dev/null" && hunk.newRange != ⟨0, 0⟩ then
-      throw (fail "deletion patch hunk must have new range 0,0")
+    throw (.file "deleted file mode requires +++ /dev/null and a source file header")
+  if hunks.isEmpty && !isEmptyGitPatch header then
+    throw (.file "expected at least one hunk")
+  validateHunks header 1 hunks.toList
 
 /-- Validate labels, Git metadata, section headers, hunk counts, and `/dev/null` invariants before rendering or applying a constructed patch. -/
 def Patch.validate : Patch → Except Error Unit
@@ -439,62 +505,68 @@ private def lineMismatchMessage (lineNum : Nat) (actual expected : TextLine) : S
   else
     base
 
-private def applyHunks (hunks : Array Hunk) (input : Array TextLine) :
-    Except Error (Array TextLine) := do
-  let mut cursor := 0
-  let mut output : Array TextLine := #[]
-  for h in [:hunks.size] do
-    let fail := Error.apply (h + 1)
-    let hunk := hunks[h]!
-    (validateHunk hunk).mapError fail
-    let oldOffset := hunk.oldRange.offset
-    if oldOffset < cursor then
-      throw (fail
-        s!"old range is out of bounds or overlaps an earlier hunk (offset {oldOffset} precedes cursor {cursor})")
-    if oldOffset + hunk.oldRange.count > input.size then
-      throw (fail
-        s!"old range is out of bounds or overlaps an earlier hunk (end {oldOffset + hunk.oldRange.count} exceeds source length {input.size})")
-    let gap := oldOffset - cursor
-    let expectedNewOffset := output.size + gap
-    if hunk.newRange.offset != expectedNewOffset then
-      throw (fail
-        s!"new range does not match the output line number (expected offset {expectedNewOffset}, got {hunk.newRange.offset})")
-    for i in [cursor:oldOffset] do
-      if (output.back?.map (! ·.terminated)).getD false then
-        throw (fail "output has a line after an unterminated line")
-      output := output.push input[i]!
-    cursor := oldOffset
-    for edit in hunk.edits do
-      if edit.kind.old then
-        let actual := input[cursor]!
-        if actual != edit.line then
-          throw (fail (lineMismatchMessage (cursor + 1) actual edit.line))
-        cursor := cursor + 1
-      if edit.kind.new then
-        if (output.back?.map (! ·.terminated)).getD false then
-          throw (fail "output has a line after an unterminated line")
-        output := output.push edit.line
-  if cursor < input.size && (output.back?.map (! ·.terminated)).getD false then
-    throw (.apply hunks.size
-      s!"output has a line after an unterminated line ({input.size - cursor} trailing source lines remain)")
-  return output ++ input.extract cursor input.size
+/-- The next source line to read and the output so far. -/
+structure Internal.ApplyState where
+  cursor : Nat := 0
+  output : Array TextLine := #[]
 
-private def applyFile (header : FileHeader) (hunks : Array Hunk) (source : String) :
+/-- Apply one line of a hunk body. -/
+def Internal.applyEdit (input : Array TextLine) (state : ApplyState) (edit : Edit) :
+    Except String ApplyState :=
+  let ⟨cursor, output⟩ := state
+  if edit.kind.old && input[cursor]? != some edit.line then
+    .error (lineMismatchMessage (cursor + 1) (input[cursor]?.getD default) edit.line)
+  else if edit.kind.new && !canAppend output then
+    .error "output has a line after an unterminated line"
+  else
+    .ok {
+      cursor := if edit.kind.old then cursor + 1 else cursor
+      output := if edit.kind.new then output.push edit.line else output
+    }
+
+/-- Copy the lines before a hunk and apply the hunk at its stated coordinates. -/
+def Internal.applyHunk (input : Array TextLine) (state : ApplyState) (hunk : Hunk) :
+    Except String ApplyState :=
+  let ⟨cursor, output⟩ := state
+  let oldOffset := hunk.oldRange.offset
+  let oldStop := oldOffset + hunk.oldRange.count
+  if oldOffset < cursor then
+    .error s!"old range is out of bounds or overlaps an earlier hunk (offset {oldOffset} precedes cursor {cursor})"
+  else if oldStop > input.size then
+    .error s!"old range is out of bounds or overlaps an earlier hunk (end {oldStop} exceeds source length {input.size})"
+  else
+    let expected := output.size + (oldOffset - cursor)
+    if hunk.newRange.offset != expected then
+      .error s!"new range does not match the output line number (expected offset {expected}, got {hunk.newRange.offset})"
+    else if cursor < oldOffset && !canAppend output then
+      .error "output has a line after an unterminated line"
+    else
+      hunk.edits.foldlM (applyEdit input) ⟨oldOffset, output ++ input.extract cursor oldOffset⟩
+
+/-- Apply hunks in order; `index` is the one-based number of the first one. -/
+def Internal.applyHunks (input : Array TextLine) (index : Nat) (state : ApplyState) :
+    List Hunk → Except Error ApplyState
+  | [] => .ok state
+  | hunk :: rest =>
+    match applyHunk input state hunk with
+    | .error message => .error (.apply index message)
+    | .ok next => applyHunks input (index + 1) next rest
+
+/-- Validate a file patch and apply it to source lines. -/
+def Internal.applyFile (header : FileHeader) (hunks : Array Hunk) (source : String) :
     Except Error (Array TextLine) := do
   validateFilePatch header hunks
-  if header.oldFile == "/dev/null" && !source.isEmpty then
-    throw (.apply 1 "a creation patch requires empty source text")
-  let lines ← applyHunks hunks (splitText source)
+  if header.oldFile == "/dev/null" && source != "" then
+    throw (.file "a creation patch requires empty source text")
+  let input := splitText source
+  let ⟨cursor, output⟩ ← applyHunks input 1 {} hunks.toList
+  if cursor < input.size && !canAppend output then
+    throw (.apply hunks.size
+      s!"output has a line after an unterminated line ({input.size - cursor} trailing source lines remain)")
+  let lines := output ++ input.extract cursor input.size
   if header.newFile == "/dev/null" && !lines.isEmpty then
-    throw (.apply (max 1 hunks.size) "a deletion patch must produce empty text")
+    throw (.file "a deletion patch must produce empty text")
   return lines
-
-private def joinText (lines : Array TextLine) : String := Id.run do
-  let mut output := ""
-  for line in lines do
-    output := output ++ line.text
-    if line.terminated then output := output.push '\n'
-  return output
 
 /-- Check the same constraints as `apply`, without serializing the result. -/
 def check (patch : Patch) (source : String) : Except Error Unit :=
@@ -577,31 +649,25 @@ private structure Anchor where
   previous : Option Nat
   deriving Inhabited
 
-private def anchorMatches (source target : Array TextLine) : Array (Nat × Nat) := Id.run do
-  let mut positions : Std.HashMap TextLine (List Nat) := {}
-  for i in [:target.size] do
-    let j := target.size - i - 1
-    positions := positions.alter target[j]! fun rest => some (j :: rest.getD [])
+/-- The longest chain of candidate pairs that increases on both sides. The input increases on the source side. -/
+private def longestChain (candidates : Array (Nat × Nat)) : Array (Nat × Nat) := Id.run do
   let mut anchors : Array Anchor := #[]
   let mut tails : Array Nat := #[]
-  for i in [:source.size] do
-    let line := source[i]!
-    if let j :: rest := positions.getD line [] then
-      positions := positions.insert line rest
-      let mut low := 0
-      let mut high := tails.size
-      if tails.back?.any (fun k => anchors[k]!.target < j) then
-        low := high
-      while low < high do
-        let mid := (low + high) / 2
-        if anchors[tails[mid]!]!.target < j then
-          low := mid + 1
-        else
-          high := mid
-      let previous := if low == 0 then none else some tails[low - 1]!
-      let index := anchors.size
-      anchors := anchors.push ⟨i, j, previous⟩
-      tails := if low == tails.size then tails.push index else tails.set! low index
+  for (i, j) in candidates do
+    let mut low := 0
+    let mut high := tails.size
+    if tails.back?.any (fun k => anchors[k]!.target < j) then
+      low := high
+    while low < high do
+      let mid := (low + high) / 2
+      if anchors[tails[mid]!]!.target < j then
+        low := mid + 1
+      else
+        high := mid
+    let previous := if low == 0 then none else some tails[low - 1]!
+    let index := anchors.size
+    anchors := anchors.push ⟨i, j, previous⟩
+    tails := if low == tails.size then tails.push index else tails.set! low index
   let mut next := tails.back?
   let mut pairs := #[]
   while let some i := next do
@@ -610,92 +676,194 @@ private def anchorMatches (source target : Array TextLine) : Array (Nat × Nat) 
     next := anchor.previous
   return pairs.reverse
 
-private def editScript (source target : Array TextLine) : Array Edit := Id.run do
-  let mut edits := #[]
-  let mut prefixLength := 0
-  while prefixLength < min source.size target.size &&
-      source[prefixLength]! == target[prefixLength]! do
-    edits := edits.push ⟨.context, source[prefixLength]!⟩
-    prefixLength := prefixLength + 1
+private def linePositions (lines : Array TextLine) : Std.HashMap TextLine (List Nat) := Id.run do
+  let mut positions : Std.HashMap TextLine (List Nat) := {}
+  for i in [:lines.size] do
+    let j := lines.size - i - 1
+    positions := positions.alter lines[j]! fun rest => some (j :: rest.getD [])
+  return positions
+
+/-- Pair the lines that occur exactly once on each side. -/
+private def uniqueMatches (source target : Array TextLine) : Array (Nat × Nat) := Id.run do
+  let sourcePositions := linePositions source
+  let targetPositions := linePositions target
+  let mut candidates := #[]
+  for i in [:source.size] do
+    let line := source[i]!
+    if let [_] := sourcePositions.getD line [] then
+      if let [j] := targetPositions.getD line [] then
+        candidates := candidates.push (i, j)
+  return longestChain candidates
+
+/-- Pair the occurrences of each line in order. -/
+private def occurrenceMatches (source target : Array TextLine) : Array (Nat × Nat) := Id.run do
+  let mut positions := linePositions target
+  let mut candidates := #[]
+  for i in [:source.size] do
+    let line := source[i]!
+    if let j :: rest := positions.getD line [] then
+      positions := positions.insert line rest
+      candidates := candidates.push (i, j)
+  return longestChain candidates
+
+/-- Match the common edges of two blocks, and pass what is left between them to `inner`. -/
+private def matchTrimmed (source target : Array TextLine)
+    (inner : Array TextLine → Array TextLine → Array (Nat × Nat)) : Array (Nat × Nat) := Id.run do
+  let mut pairs := #[]
+  let mut start := 0
+  while start < min source.size target.size && source[start]! == target[start]! do
+    pairs := pairs.push (start, start)
+    start := start + 1
   let mut oldStop := source.size
   let mut newStop := target.size
-  while oldStop > prefixLength && newStop > prefixLength &&
-      source[oldStop - 1]! == target[newStop - 1]! do
+  while oldStop > start && newStop > start && source[oldStop - 1]! == target[newStop - 1]! do
     oldStop := oldStop - 1
     newStop := newStop - 1
-  let oldMiddle := source.extract prefixLength oldStop
-  let newMiddle := target.extract prefixLength newStop
-  let pairs :=
-    if oldMiddle.isEmpty || newMiddle.isEmpty then #[]
-    else
-      match myersMatches oldMiddle newMiddle 64 with
-      | some pairs => pairs
-      | none => anchorMatches oldMiddle newMiddle
-  let mut oldCursor := prefixLength
-  let mut newCursor := prefixLength
-  for (oldIndex, newIndex) in pairs.push (oldMiddle.size, newMiddle.size) do
-    let i := oldIndex + prefixLength
-    let j := newIndex + prefixLength
-    for k in [oldCursor:i] do
-      edits := edits.push ⟨.remove, source[k]!⟩
-    for k in [newCursor:j] do
-      edits := edits.push ⟨.add, target[k]!⟩
-    if i < oldStop then
-      edits := edits.push ⟨.context, source[i]!⟩
-      oldCursor := i + 1
-      newCursor := j + 1
-  for i in [oldStop:source.size] do
-    edits := edits.push ⟨.context, source[i]!⟩
-  return edits
+  if start < oldStop && start < newStop then
+    for (i, j) in inner (source.extract start oldStop) (target.extract start newStop) do
+      pairs := pairs.push (start + i, start + j)
+  for k in [:source.size - oldStop] do
+    pairs := pairs.push (oldStop + k, newStop + k)
+  return pairs
 
-private def diffWindows (edits : Array Edit) (context : Nat) :
-    Array (Nat × Nat) := Id.run do
-  let mut windows := #[]
-  let mut current : Option (Nat × Nat) := none
-  for i in [:edits.size] do
-    if edits[i]!.kind != .context then
-      let start := i - context
-      let stop := min (i + context + 1) edits.size
-      if let some (previousStart, previousStop) := current then
-        if start ≤ previousStop then
-          current := some (previousStart, stop)
-        else
-          windows := windows.push (previousStart, previousStop)
-          current := some (start, stop)
-      else
-        current := some (start, stop)
-  return if let some window := current then windows.push window else windows
+/-- A shortest edit script for small distances, and pairs of occurrences otherwise. -/
+private def matchBlock (source target : Array TextLine) : Array (Nat × Nat) :=
+  (myersMatches source target 64).getD (occurrenceMatches source target)
 
-/-- Generate a unified patch with three context lines by default. Labels have no LF or tab. -/
-def diff (source target : String) (oldFile := "a/file") (newFile := "b/file")
-    (context : Nat := 3) : Patch := Id.run do
-  let edits := editScript (splitText source) (splitText target)
-  let windows := diffWindows edits context
-  if windows.isEmpty then return .empty
-  let mut oldOffset := 0
-  let mut newOffset := 0
-  let mut previousStop := 0
-  let mut hunks := #[]
-  for (start, stop) in windows do
-    let gap := start - previousStop
-    oldOffset := oldOffset + gap
-    newOffset := newOffset + gap
-    let mut body := #[]
-    let mut oldCount := 0
-    let mut newCount := 0
-    for i in [start:stop] do
-      let edit := edits[i]!
-      body := body.push edit
-      if edit.kind.old then oldCount := oldCount + 1
-      if edit.kind.new then newCount := newCount + 1
-    hunks := hunks.push {
+/-- Split two blocks at the lines that are unique on both sides, and match the blocks between them. -/
+private def matchAroundUnique (source target : Array TextLine) : Array (Nat × Nat) := Id.run do
+  let mut pairs := #[]
+  let mut oldStart := 0
+  let mut newStart := 0
+  for (oldStop, newStop) in (uniqueMatches source target).push (source.size, target.size) do
+    let blocks := matchTrimmed (source.extract oldStart oldStop) (target.extract newStart newStop)
+      matchBlock
+    for (i, j) in blocks do
+      pairs := pairs.push (oldStart + i, newStart + j)
+    if oldStop < source.size then
+      pairs := pairs.push (oldStop, newStop)
+    oldStart := oldStop + 1
+    newStart := newStop + 1
+  return pairs
+
+private def matchLines (source target : Array TextLine) : Array (Nat × Nat) :=
+  matchTrimmed source target fun source target =>
+    (myersMatches source target 64).getD (matchAroundUnique source target)
+
+namespace Internal
+
+/-- The edits so far and the next line of each side. -/
+structure ScriptState where
+  edits : Array Edit := #[]
+  oldCursor : Nat := 0
+  newCursor : Nat := 0
+
+/-- Remove old lines and add new lines up to the given stops. -/
+def ScriptState.advance (state : ScriptState) (source target : Array TextLine)
+    (oldStop newStop : Nat) : ScriptState :=
+  let ⟨edits, oldCursor, newCursor⟩ := state
+  let edits := source.foldl (fun edits line => edits.push ⟨.remove, line⟩) edits oldCursor oldStop
+  let edits := target.foldl (fun edits line => edits.push ⟨.add, line⟩) edits newCursor newStop
+  ⟨edits, oldStop, newStop⟩
+
+/-- Keep a matched line. A pair that goes back or joins unequal lines is ignored. -/
+def ScriptState.keep (source target : Array TextLine) (state : ScriptState)
+    (pair : Nat × Nat) : ScriptState :=
+  let (i, j) := pair
+  if state.oldCursor ≤ i && state.newCursor ≤ j then
+    match source[i]?, target[j]? with
+    | some old, some new =>
+      if old == new then
+        let ⟨edits, _, _⟩ := state.advance source target i j
+        ⟨edits.push ⟨.context, old⟩, i + 1, j + 1⟩
+      else state
+    | _, _ => state
+  else state
+
+/-- The edits that turn `source` into `target` and keep the matched lines. -/
+def editScript (source target : Array TextLine) (pairs : Array (Nat × Nat)) : Array Edit :=
+  ((pairs.foldl (ScriptState.keep source target) {}).advance source target
+    source.size target.size).edits
+
+/-- The finished windows and the one that may still grow. -/
+structure WindowState where
+  windows : Array (Nat × Nat) := #[]
+  current : Option (Nat × Nat) := none
+
+/-- Extend the windows with the edit at index `i`. -/
+def WindowState.add (edits : Array Edit) (context : Nat) (state : WindowState) (i : Nat) :
+    WindowState :=
+  if edits[i]?.all (·.kind == .context) then state else
+    let start := i - context
+    let stop := min (i + context + 1) edits.size
+    match state with
+    | ⟨windows, none⟩ => ⟨windows, some (start, stop)⟩
+    | ⟨windows, some (previousStart, previousStop)⟩ =>
+      if start ≤ previousStop then ⟨windows, some (previousStart, stop)⟩
+      else ⟨windows.push (previousStart, previousStop), some (start, stop)⟩
+
+/-- Ranges of edits that hold every change and its context lines. -/
+def diffWindows (edits : Array Edit) (context : Nat) : Array (Nat × Nat) :=
+  let ⟨windows, current⟩ := edits.size.fold (init := ({} : WindowState))
+    fun i _ state => state.add edits context i
+  match current with
+  | none => windows
+  | some window => windows.push window
+
+/-- The hunks so far, and the edits and lines of each side before the next one. -/
+structure HunkState where
+  hunks : Array Hunk := #[]
+  stop : Nat := 0
+  oldOffset : Nat := 0
+  newOffset : Nat := 0
+
+/-- Append the hunk for a window of edits. The edits since the last window are context lines. -/
+def HunkState.add (edits : Array Edit) (state : HunkState) (window : Nat × Nat) : HunkState :=
+  let ⟨hunks, previousStop, oldOffset, newOffset⟩ := state
+  let (start, stop) := window
+  let oldOffset := oldOffset + (start - previousStop)
+  let newOffset := newOffset + (start - previousStop)
+  let body := edits.extract start stop
+  let oldCount := body.countP (·.kind.old)
+  let newCount := body.countP (·.kind.new)
+  { hunks := hunks.push {
       oldRange := .atOffset oldOffset oldCount
       newRange := .atOffset newOffset newCount
       edits := body
     }
+    stop
     oldOffset := oldOffset + oldCount
-    newOffset := newOffset + newCount
-    previousStop := stop
-  return .file ⟨oldFile, newFile, #[]⟩ hunks
+    newOffset := newOffset + newCount }
+
+/-- The hunks that turn `source` into `target`; none when the texts are equal. -/
+def diffHunks (source target : Array TextLine) (pairs : Array (Nat × Nat)) (context : Nat) :
+    Array Hunk :=
+  let edits := editScript source target pairs
+  ((diffWindows edits context).foldl (HunkState.add edits) {}).hunks
+
+/-- A patch with the given header labels, which the caller has checked. -/
+def diffWith (source target oldFile newFile : String) (pairs : Array (Nat × Nat))
+    (context : Nat) : Patch :=
+  let hunks := diffHunks (splitText source) (splitText target) pairs context
+  if hunks.isEmpty then .empty else .file ⟨oldFile, newFile, #[]⟩ hunks
+
+end Internal
+
+/-- Generate a unified patch between two texts of a file, with three context lines by default. Every result passes `Patch.validate`. Use `diff?` for labels from outside the program and for `/dev/null`. -/
+def diff (source target : String) (oldFile : FileLabel := { value := "a/file" })
+    (newFile : FileLabel := { value := "b/file" }) (context : Nat := 3) : Patch :=
+  diffWith source target oldFile.value newFile.value
+    (matchLines (splitText source) (splitText target)) context
+
+/-- Generate a unified patch with labels checked at run time. `/dev/null` marks a missing file, so the text of that side must be empty. -/
+def diff? (source target : String) (oldFile newFile : String) (context : Nat := 3) :
+    Except Error Patch := do
+  validateLabels oldFile newFile
+  if oldFile == "/dev/null" && source != "" then
+    throw (.file "a creation patch requires empty source text")
+  if newFile == "/dev/null" && target != "" then
+    throw (.file "a deletion patch must produce empty text")
+  return diffWith source target oldFile newFile
+    (matchLines (splitText source) (splitText target)) context
 
 end Leansplice

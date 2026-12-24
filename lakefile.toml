@@ -1,10 +1,11 @@
 name = "leansplice"
-version = "0.1.0"
+version = "0.2.0"
 defaultTargets = ["Leansplice", "leansplice"]
 testDriver = "tests"
 
 [[lean_lib]]
 name = "Leansplice"
+globs = ["Leansplice.*"]
 
 [[lean_exe]]
 name = "leansplice"

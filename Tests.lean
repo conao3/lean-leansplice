@@ -14,6 +14,14 @@ def unwrap (result : Except Error α) : IO α :=
 def hasSubstring (haystack needle : String) : Bool :=
   !needle.isEmpty && (haystack.splitOn needle).length > 1
 
+def rejectFile [Repr α] (name : String) (reason : String) (result : Except Error α) : IO Unit := do
+  match result with
+  | .ok value => throw (IO.userError s!"{name}: expected a file error ({reason}), got {repr value}")
+  | .error (.file message) =>
+    unless hasSubstring message reason do
+      throw (IO.userError s!"{name}: expected {repr reason}, got {message}")
+  | .error error => throw (IO.userError s!"{name}: expected a file error, got {error}")
+
 def reject [Repr α] (name : String) (expectedHunk : Nat) (reason : String)
     (result : Except Error α) : IO Unit := do
   match result with
@@ -23,6 +31,8 @@ def reject [Repr α] (name : String) (expectedHunk : Nat) (reason : String)
   | .error (.parse line message) =>
     throw (IO.userError
       s!"{name}: expected apply error, got parse error at line {line}: {message}")
+  | .error (.file message) =>
+    throw (IO.userError s!"{name}: expected apply error, got file error: {message}")
   | .error (.apply hunk message) =>
     unless hunk == expectedHunk && hasSubstring message reason do
       throw (IO.userError
@@ -37,6 +47,8 @@ def malformed (name : String) (expectedLine : Nat) (reason : String)
   | .error (.apply hunk message) =>
     throw (IO.userError
       s!"{name}: expected parse error, got apply error at hunk {hunk}: {message}")
+  | .error (.file message) =>
+    throw (IO.userError s!"{name}: expected parse error, got file error: {message}")
   | .error (.parse line message) =>
     unless line == expectedLine && hasSubstring message reason do
       throw (IO.userError
@@ -118,8 +130,8 @@ def main : IO Unit := do
     check s!"{name} preserves Git metadata" (render emptyPatch) text
     check s!"{name} applies to empty text" (← unwrap (apply emptyPatch "")) ""
     check s!"{name} passes a dry run" (← unwrap (Leansplice.check emptyPatch "")) ()
-    reject s!"{name} cannot discard existing text" 1 reason (apply emptyPatch "\n")
-    reject s!"{name} dry run rejects existing text" 1 reason (Leansplice.check emptyPatch "\n")
+    rejectFile s!"{name} cannot discard existing text" reason (apply emptyPatch "\n")
+    rejectFile s!"{name} dry run rejects existing text" reason (Leansplice.check emptyPatch "\n")
   let .file emptyCreateHeader _ ← unwrap (parse emptyCreation)
     | throw (IO.userError "expected file patch for empty creation")
   let renamedEmptyCreate := Patch.file { emptyCreateHeader with newFile := "b/custom.txt" } #[]
@@ -191,7 +203,7 @@ def main : IO Unit := do
     (headers ++ "@@ -1_0,1 +1_0,1 @@\n-x\n+y\n")
   malformed "underscore in range count" 3 "expected a unified hunk header"
     (headers ++ "@@ -1,1_0 +1,1_0 @@\n-x\n+y\n")
-  reject "a manually constructed hunkless patch still fails" 1 "expected at least one hunk"
+  rejectFile "a manually constructed hunkless patch still fails" "expected at least one hunk"
     (apply (.file ⟨"a/file", "b/file", #[]⟩ #[]) "")
   reject "no relocation" 1 "source line 1 does not match" (apply patch "other\nold\n")
   reject "wrong final LF" 1 "source line 1 does not match (differs only in final newline)"
@@ -242,12 +254,12 @@ def main : IO Unit := do
   check "render strips header timestamps" (render datedCreation)
     ("--- /dev/null\n+++ b/file\n" ++ creation)
   check "creation with a timestamp" (← unwrap (apply datedCreation "")) "created\n"
-  reject "timestamped creation requires empty source" 1
+  rejectFile "timestamped creation requires empty source"
     "a creation patch requires empty source text" (apply datedCreation "existing\n")
   let datedDeletion ← unwrap (parse ("--- a/file" ++ timestamp ++ "+++ /dev/null" ++
     timestamp ++ "@@ -1 +0,0 @@\n-x\n"))
   check "deletion with a timestamp" (← unwrap (apply datedDeletion "x\n")) ""
-  reject "timestamped deletion must leave empty output" 1
+  rejectFile "timestamped deletion must leave empty output"
     "a deletion patch must produce empty text" (apply datedDeletion "x\ny\n")
   malformed "timestamp without a file label" 1 "expected a --- file header"
     ("--- " ++ timestamp ++ "+++ b/file\n" ++ creation)
@@ -309,20 +321,20 @@ def main : IO Unit := do
   malformed "empty unterminated line" 3 "invalid line content"
     (headers ++ "@@ -0,0 +1 @@\n+\n" ++ marker)
   let validHunk : Hunk :=
-    ⟨⟨1, 1⟩, ⟨1, 1⟩, " init", #[⟨.remove, ⟨"x", true⟩⟩, ⟨.add, ⟨"y", true⟩⟩]⟩
+    ⟨⟨1, 1⟩, ⟨1, 1⟩, some "init", #[⟨.remove, ⟨"x", true⟩⟩, ⟨.add, ⟨"y", true⟩⟩]⟩
   for badLabel in ["", "a\nb", "a\rb", "a\tb"] do
-    reject s!"validate rejects invalid oldFile {repr badLabel}" 1
+    rejectFile s!"validate rejects invalid oldFile {repr badLabel}"
       "file header labels must be nonempty"
       (Patch.file ⟨badLabel, "b/file", #[]⟩ #[validHunk]).validate
-    reject s!"validate rejects invalid newFile {repr badLabel}" 1
+    rejectFile s!"validate rejects invalid newFile {repr badLabel}"
       "file header labels must be nonempty"
       (Patch.file ⟨"a/file", badLabel, #[]⟩ #[validHunk]).validate
-  reject "validate rejects both /dev/null" 1 "cannot both be /dev/null"
+  rejectFile "validate rejects both /dev/null" "cannot both be /dev/null"
     (Patch.file ⟨"/dev/null", "/dev/null", #[]⟩
       #[{ validHunk with oldRange := ⟨0, 0⟩, newRange := ⟨0, 0⟩ }]).validate
-  for badSection in ["title", " a\nb", " a\rb"] do
+  for badSection in ["a\nb", "a\rb"] do
     let badPatch := Patch.file ⟨"a/file", "b/file", #[]⟩
-      #[{ validHunk with sectionHeader := badSection }]
+      #[{ validHunk with sectionHeader := some badSection }]
     reject s!"validate rejects sectionHeader {repr badSection}" 1
       "invalid hunk section header" badPatch.validate
     reject s!"apply rejects sectionHeader {repr badSection}" 1
@@ -335,10 +347,10 @@ def main : IO Unit := do
       "invalid Git prelude line")
   ] do
     let badPatch := Patch.file ⟨"a/file", "b/file", badPrelude⟩ #[validHunk]
-    reject s!"validate rejects prelude ({label})" 1 reason badPatch.validate
-    reject s!"apply rejects prelude ({label})" 1 reason (apply badPatch "x\n")
+    rejectFile s!"validate rejects prelude ({label})" reason badPatch.validate
+    rejectFile s!"apply rejects prelude ({label})" reason (apply badPatch "x\n")
   let embeddedLfHunk : Hunk :=
-    ⟨⟨1, 1⟩, ⟨1, 1⟩, "", #[⟨.remove, ⟨"a\nb", true⟩⟩, ⟨.add, ⟨"c", true⟩⟩]⟩
+    ⟨⟨1, 1⟩, ⟨1, 1⟩, none, #[⟨.remove, ⟨"a\nb", true⟩⟩, ⟨.add, ⟨"c", true⟩⟩]⟩
   let embeddedLfPatch := Patch.file ⟨"a/file", "b/file", #[]⟩ #[embeddedLfHunk]
   reject "validate rejects LF inside TextLine" 1 "invalid line content"
     embeddedLfPatch.validate
@@ -347,26 +359,71 @@ def main : IO Unit := do
   reject "check rejects LF inside TextLine" 1 "invalid line content"
     (Leansplice.check embeddedLfPatch "a\nb\n")
   let countMismatchPatch := Patch.file ⟨"a/file", "b/file", #[]⟩
-    #[⟨⟨1, 2⟩, ⟨1, 1⟩, "", #[⟨.remove, ⟨"x", true⟩⟩, ⟨.add, ⟨"y", true⟩⟩]⟩]
+    #[⟨⟨1, 2⟩, ⟨1, 1⟩, none, #[⟨.remove, ⟨"x", true⟩⟩, ⟨.add, ⟨"y", true⟩⟩]⟩]
   reject "apply rejects direct hunk count mismatch" 1
     "hunk body does not match its line counts" (apply countMismatchPatch "x\n")
   let unchangedHunkPatch := Patch.file ⟨"a/file", "b/file", #[]⟩
-    #[⟨⟨1, 1⟩, ⟨1, 1⟩, "", #[⟨.context, ⟨"x", true⟩⟩]⟩]
+    #[⟨⟨1, 1⟩, ⟨1, 1⟩, none, #[⟨.context, ⟨"x", true⟩⟩]⟩]
   reject "apply rejects direct unchanged hunk" 1
     "hunk contains no changes" (apply unchangedHunkPatch "x\n")
-  let customDiff := diff "old\n" "new\n" (oldFile := "a/custom name.txt")
-    (newFile := "b/custom name.txt")
+  let customDiff := diff "old\n" "new\n" (oldFile := { value := "a/custom name.txt" })
+    (newFile := { value := "b/custom name.txt" })
   check "custom-label diff validates" (← unwrap customDiff.validate) ()
   check "custom-label diff round trips" (← unwrap (parse (render customDiff))) customDiff
   check "custom-label diff applies" (← unwrap (apply customDiff "old\n")) "new\n"
-  let createDiff := diff "" "created\n" (oldFile := "/dev/null") (newFile := "b/new.txt")
+  let createDiff ← unwrap (diff? "" "created\n" "/dev/null" "b/new.txt")
   check "creation diff with /dev/null validates" (← unwrap createDiff.validate) ()
   check "creation diff round trips" (← unwrap (parse (render createDiff))) createDiff
   check "creation diff applies" (← unwrap (apply createDiff "")) "created\n"
-  let deleteDiff := diff "gone\n" "" (oldFile := "a/old.txt") (newFile := "/dev/null")
+  let deleteDiff ← unwrap (diff? "gone\n" "" "a/old.txt" "/dev/null")
   check "deletion diff with /dev/null validates" (← unwrap deleteDiff.validate) ()
   check "deletion diff round trips" (← unwrap (parse (render deleteDiff))) deleteDiff
   check "deletion diff applies" (← unwrap (apply deleteDiff "gone\n")) ""
+  check "default labels do not depend on the text" (render (diff "" "x\n"))
+    "--- a/file\n+++ b/file\n@@ -0,0 +1 @@\n+x\n"
+  for badLabel in ["", "a\nb", "a\rb", "a\tb"] do
+    check s!"FileLabel rejects {repr badLabel}" (FileLabel.ofString? badLabel) none
+    rejectFile s!"diff? rejects old label {repr badLabel}" "file header labels must be nonempty"
+      (diff? "x\n" "y\n" badLabel "b/file")
+    rejectFile s!"diff? rejects new label {repr badLabel}" "file header labels must be nonempty"
+      (diff? "x\n" "x\n" "a/file" badLabel)
+  check "FileLabel rejects /dev/null" (FileLabel.ofString? "/dev/null") none
+  check "FileLabel keeps the label" ((FileLabel.ofString? "a/é f").map (·.value)) (some "a/é f")
+  rejectFile "diff? rejects two missing files" "cannot both be /dev/null"
+    (diff? "" "" "/dev/null" "/dev/null")
+  rejectFile "diff? rejects text in a missing old file" "requires empty source text"
+    (diff? "x\n" "y\n" "/dev/null" "b/file")
+  rejectFile "diff? rejects text in a missing new file" "must produce empty text"
+    (diff? "x\n" "y\n" "a/file" "/dev/null")
+  check "diff? agrees with diff" (← unwrap (diff? "x\n" "y\n" "a/file" "b/file"))
+    (diff "x\n" "y\n")
+  check "file errors name the patch" (toString (Error.file "reason")) "patch: reason"
+  for (suffix, expected) in [("", none), (" ", some ""), (" title", some "title"),
+      ("  two spaces", some " two spaces")] do
+    let text := headers ++ s!"@@ -1 +1 @@{suffix}\n-old\n+new\n"
+    let parsed ← unwrap (parse text)
+    let .file _ hunks := parsed | throw (IO.userError "expected a file patch")
+    check s!"section header {repr suffix}" (hunks.map (·.sectionHeader)) #[expected]
+    check s!"section header {repr suffix} renders" (render parsed) text
+  let translated := "\\ ファイル末尾に改行がありません\n"
+  let translatedPatch ← unwrap (parse (headers ++ "@@ -1 +1 @@\n-é\n" ++ translated ++
+    "+文\n" ++ "\\ Kein Zeilenumbruch am Dateiende.\n"))
+  check "translated markers render in English" (render translatedPatch) withoutLF
+  check "translated markers apply" (← unwrap (apply translatedPatch "é")) "文"
+  malformed "a marker needs a space after the backslash" 5 "expected a context, removal"
+    (headers ++ "@@ -1 +1 @@\n-x\n\\No newline\n+y\n")
+  -- The added block repeats lines of the kept one; its unique line decides which copy is kept.
+  let mut blockSource := ""
+  let mut blockTarget := ""
+  for i in [:40] do
+    blockTarget := blockTarget ++ s!"fn added{i}\n\{\nreturn\n}\n"
+  for i in [:40] do
+    blockSource := blockSource ++ s!"fn kept{i}\n\{\nreturn\n}\n"
+    blockTarget := blockTarget ++ s!"fn kept{i}\n\{\nreturn\n}\n"
+  let blockPatch := diff (blockSource ++ "old\n") (blockTarget ++ "new\n") (context := 1000)
+  check "unique lines anchor repeated blocks" (countContextPrefix blockPatch "") 160
+  check "anchored blocks apply" (← unwrap (apply blockPatch (blockSource ++ "old\n")))
+    (blockTarget ++ "new\n")
   let examples := #["", "\n", "é", "é\n", "a\nb\n", "x\r\ny\r\n", "x\n\ny", "--- x\n+++ y\n"]
   for source in examples do
     for target in examples do

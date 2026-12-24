@@ -6,6 +6,14 @@
     flake-parts.url = "github:hercules-ci/flake-parts";
     treefmt-nix.url = "github:numtide/treefmt-nix";
     treefmt-nix.inputs.nixpkgs.follows = "nixpkgs";
+    leankeel = {
+      url = "github:conao3/rust-leankeel/7845e1803c728102ff831cdf520a1d07ae387312";
+      inputs.nixpkgs.follows = "nixpkgs";
+      inputs.flake-parts.follows = "flake-parts";
+      inputs.treefmt-nix.follows = "treefmt-nix";
+      # Only the development shell of leankeel uses leanfran.
+      inputs.leanfran.follows = "";
+    };
   };
 
   outputs =
@@ -65,6 +73,34 @@
               cp -r bin include lib share src "$out/"
             '';
           };
+          # leankeel elaborates sources with the Lean version that its adapter is built with.
+          leankeelAdapter = inputs.leankeel.packages.${system}.adapter.overrideAttrs {
+            nativeBuildInputs = [
+              lean
+              pkgs.makeWrapper
+            ];
+            LEAN_CC = "${pkgs.stdenv.cc}/bin/cc";
+            # Lean implements the generated `ctorIdx` of each inductive type with `implemented_by`.
+            postPatch = ''
+              substituteInPlace Main.lean --replace-fail \
+                'if rules.contains "leankeel.implementedBy" then' \
+                'if rules.contains "leankeel.implementedBy" && (isCtorIdxCore? env name).isNone then'
+            '';
+            installPhase = ''
+              install -Dm755 .lake/build/bin/leankeel-adapter "$out/bin/leankeel-adapter"
+              wrapProgram "$out/bin/leankeel-adapter" --set LEAN_SYSROOT ${lean}
+            '';
+          };
+          leankeel = inputs.leankeel.packages.${system}.default.overrideAttrs {
+            # The tests of leankeel expect the messages of its own Lean version.
+            doCheck = false;
+            LEANKEEL_ADAPTER = "${leankeelAdapter}/bin/leankeel-adapter";
+            postInstall = ''
+              wrapProgram "$out/bin/leankeel" \
+                --set LEANKEEL_ADAPTER ${leankeelAdapter}/bin/leankeel-adapter \
+                --prefix PATH : ${pkgs.lib.makeBinPath [ lean ]}
+            '';
+          };
         in
         {
           treefmt.programs.nixfmt.enable = true;
@@ -72,6 +108,7 @@
             packages = [
               config.treefmt.build.wrapper
               lean
+              leankeel
               pkgs.git
               pkgs.gnumake
             ];
@@ -87,6 +124,7 @@
                 ./lake-manifest.json
                 ./lean-toolchain
                 ./Leansplice.lean
+                ./Leansplice
                 ./Main.lean
                 ./Tests.lean
                 ./LICENSE

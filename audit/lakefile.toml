@@ -1,0 +1,25 @@
+name = "leansplice-audit"
+defaultTargets = ["Audit"]
+
+[[lean_lib]]
+name = "Model"
+globs = ["Model.+"]
+
+[[lean_lib]]
+name = "Audit"
+globs = ["Audit.+"]
+
+[[require]]
+name = "leansplice"
+path = ".."
+
+[[require]]
+name = "leanassay"
+git = "https://github.com/conao3/lean-leanassay"
+rev = "e13db624326c0b776f8486924462b5ee87937f08"
+
+# leanassay needs a plausible release for the Lean version in lean-toolchain.
+[[require]]
+name = "plausible"
+git = "https://github.com/leanprover-community/plausible"
+rev = "v4.37.0"

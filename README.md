@@ -14,6 +14,7 @@
 <p align="center">
   <a href="#try-the-cli">Try the CLI</a> |
   <a href="#lean-api">Lean API</a> |
+  <a href="#proofs">Proofs</a> |
   <a href="#supported-patches">Supported patches</a> |
   <a href="#development">Development</a> |
   <a href="#diff-benchmark">Diff benchmark</a>
@@ -21,10 +22,57 @@
 
 # leansplice
 
-Leansplice is a dependency-free Lean 4 library and CLI for parsing, rendering,
-generating, and strictly applying unified diffs to a single UTF-8 text file.
+Patch tools guess. When a hunk does not match its line numbers, `patch` searches
+nearby lines and applies it there, and the paths in the patch decide which files
+change. A patch for another version of a file can land in the wrong place without
+an error.
 
-The name pairs `lean` with `splice`, from splicing and applying unified diffs.
+leansplice applies a unified diff to one text at its exact coordinates or
+rejects it, and never writes a file:
+
+```sh
+nix run github:conao3/lean-leansplice -- apply change.patch old.txt
+```
+
+Before, `old.txt` and `change.patch`:
+
+```text
+host = localhost
+port = 8080
+debug = true
+```
+
+```diff
+--- a/file
++++ b/file
+@@ -1,3 +1,3 @@
+ host = localhost
+-port = 8080
++port = 9090
+ debug = true
+```
+
+After, on stdout:
+
+```text
+host = localhost
+port = 9090
+debug = true
+```
+
+With one more line at the top of the file, GNU `patch` moves the hunk, and
+leansplice exits with status 1 and prints no text:
+
+```console
+$ patch moved.txt change.patch
+patching file moved.txt
+Hunk #1 succeeded at 2 (offset 1 line).
+$ leansplice apply change.patch moved.txt
+leansplice: hunk 1: source line 1 does not match
+```
+
+leansplice is also a Lean 4 library without dependencies. Lean checks the proof
+that [applying a generated diff gives the target text](#proofs), for all texts.
 
 ## Try the CLI
 
@@ -47,7 +95,9 @@ lake build
 # Validate without printing the patched text
 .lake/build/bin/leansplice apply --check change.patch old.txt
 # Generate a patch with no context lines
-.lake/build/bin/leansplice diff -U 0 old.txt new.txt > change.patch
+.lake/build/bin/leansplice diff -U0 old.txt new.txt > change.patch
+# Name the files in the patch headers
+.lake/build/bin/leansplice diff --label a/app.conf --label b/app.conf old.txt new.txt
 # Read the patch from stdin
 .lake/build/bin/leansplice apply - old.txt < change.patch
 ```
@@ -55,16 +105,22 @@ lake build
 `apply` reads the named source file and prints the result without modifying it.
 If the patch is rejected, it prints a diagnostic to stderr and exits nonzero
 without printing partial output. `apply --check` performs the same validation but
-prints nothing on success. `diff` uses the labels `a/file` and `b/file` and
-defaults to three context lines. Use `-U N` to set a nonnegative ASCII integer
-context count. Git generally requires `git apply --unidiff-zero` for patches made
-with `-U 0`. Identical inputs produce an empty patch.
+prints nothing on success.
 
-Use `-` for one stdin input per command. Use `--` before filenames starting
-with a dash, or `./-` for a literal file named `-`. `--help` or `-h` prints the
-command syntax. Exit status is 0 on success (including `diff` when the inputs
-differ, unlike `diff(1)`), 1 on patch or I/O errors (including stdout write or
-broken-pipe errors), and 2 for invalid arguments.
+| `diff` option | Meaning |
+| --- | --- |
+| `-U N`, `-UN`, `--unified N`, `--unified=N` | Print `N` context lines, a nonnegative ASCII integer. The default is 3. |
+| `--label LABEL`, `--label=LABEL` | Name the old file, and the new file when repeated. The defaults are `a/file` and `b/file`. `/dev/null` marks a missing file and requires empty text on that side. |
+
+Git generally requires `git apply --unidiff-zero` for patches made with `-U 0`.
+Identical inputs produce an empty patch.
+
+Options come before the file operands. Use `-` for one stdin input per command.
+Use `--` before filenames starting with a dash, or `./-` for a literal file named
+`-`. `--help` or `-h` prints the command syntax, also after `apply` or `diff`, and
+`--version` or `-V` prints the version. Exit status is 0 on success (including
+`diff` when the inputs differ, unlike `diff(1)`), 1 on patch, label, or I/O errors
+(including stdout write or broken-pipe errors), and 2 for invalid arguments.
 
 Inputs are read into memory in full; callers handling untrusted data should
 enforce input size limits externally. Large inputs (such as 100,000-line files)
@@ -73,14 +129,13 @@ run within the default 8 MB stack limit without raising `ulimit -s`.
 ## Lean API
 
 To use the library from a Lake project, add `leansplice` to your `lakefile.toml`
-with the same Lean version and pin `rev` to a full commit SHA for reproducible
-builds:
+with the same Lean version:
 
 ```toml
 [[require]]
 name = "leansplice"
 git = "https://github.com/conao3/lean-leansplice.git"
-rev = "d752e111ee4cf1b5dfcd0cdca0160bc580113b6b"
+rev = "v0.2.0"
 ```
 
 ```lean
@@ -99,20 +154,43 @@ Core types and functions in `Leansplice`:
 
 - `Patch` (`.empty` or `.file header hunks`), `FileHeader`, `Hunk`, `LineRange`,
   `Edit`, `EditKind`, and `TextLine`.
-- `Error`: `.parse line message` (one-based patch line) or `.apply hunk message`
-  (one-based hunk index, or `1` for file-level checks).
+- `Error`: `.parse line message` (one-based patch line), `.apply hunk message`
+  (one-based hunk index), or `.file message` (the patch as a whole).
 - `parse : String → Except Error Patch` and `render : Patch → String`.
 - `apply : Patch → String → Except Error String` and
-  `check : Patch → String → Except Error Unit` (proved equivalent on errors via
-  `check_eq_apply_map`).
-- `diff : String → String → (oldFile := "a/file") → (newFile := "b/file") → (context := 3) → Patch`.
-- `Patch.validate : Patch → Except Error Unit` to check constructed patches or
-  custom `diff` labels before calling `render`.
+  `check : Patch → String → Except Error Unit`.
+- `diff`, which takes two texts and optional `oldFile`, `newFile`, and `context`
+  arguments, and returns a `Patch`. Its labels are `FileLabel`s, checked at compile
+  time for literals: `(oldFile := { value := "a/app.conf" })`.
+- `diff?`, which takes its two labels as `String`s, accepts `/dev/null` for a side
+  without text, and returns `Except Error Patch`. `FileLabel.ofString?` checks one
+  label at run time.
+- `Patch.validate : Patch → Except Error Unit` to check constructed patches before
+  calling `render`. Patches from `parse`, `diff`, and `diff?` are valid.
 
-`Leansplice.diff` accepts optional `oldFile`, `newFile`, and `context`
-arguments. Use nonempty labels without LF, CR, or tabs, and reserve `/dev/null`
-for a missing file side; call `patch.validate` when labels come from external
-inputs. The default context is three lines, and nearby edits share a hunk.
+A label is nonempty and has no LF, CR, or tab. An empty text does not say whether
+its file exists, so `diff` keeps its labels for empty texts; use `diff?` with
+`/dev/null` for a file that is created or deleted. `Hunk.sectionHeader` is the text
+after `@@` and one space, or `none`. The default context is three lines, and nearby
+edits share a hunk.
+
+## Proofs
+
+`import Leansplice.Proofs` provides these theorems, which use no axioms beyond
+those of Lean's standard library:
+
+| Theorem | Statement |
+| --- | --- |
+| `apply_diff` | `apply (diff source target …) source = .ok target` for all texts, labels, and context counts |
+| `validate_diff` | `(diff source target …).validate = .ok ()` |
+| `apply_diff?` | a patch that `diff?` returns is valid and turns its source into its target |
+| `Internal.joinText_splitText` | splitting a text into lines and joining them gives the same text |
+| `LineRange.offset_atOffset`, `LineRange.atOffset_offset` | line ranges and offsets convert both ways |
+
+`check_eq_apply_map`, in `Leansplice` itself, states that `check` succeeds or fails
+with the same error as `apply`. The diff proof holds for any line matcher, so the
+matching heuristics affect only the size of a patch. That `parse` inverts `render`
+is tested and not proved.
 
 ## Supported patches
 
@@ -128,16 +206,16 @@ inputs. The default context is three lines, and nearby edits share a hunk.
   relocates a hunk. Bare empty lines within a hunk count as blank context.
   Text outside the hunks is copied as-is.
 - Patch headers and markers must use LF line endings; CRs inside hunk content
-  lines are kept verbatim. English `\ No newline at end of file` markers are
-  preserved. An empty patch is a no-op. Creation and deletion patches require
+  lines are kept verbatim. Any line that starts with a backslash and a space marks a
+  missing final newline, as Git and GNU diff translate the text; rendering writes
+  `\ No newline at end of file`. An empty patch is a no-op. Creation and deletion patches require
   `/dev/null` on the missing side (with `0,0` hunk ranges on that side) and apply
   to and from empty text, including Git's header-only regular-file patches for
   an empty blob. That header-only form keeps the Git prelude for rendering and
   uses placeholder labels on the side with no explicit file header.
 - Out of scope: binary, multi-file, rename or copy, submodule, symbolic-link,
   and mode-only patches; `git format-patch` headers and trailers; CRLF-delimited
-  patch headers or markers; translated non-English no-newline markers; and
-  unquoting of Git C-escaped paths. There is no fuzz matching, three-way merge,
+  patch headers or markers; and unquoting of Git C-escaped paths. There is no fuzz matching, three-way merge,
   or file writing in the library.
 
 ## Development
@@ -145,50 +223,53 @@ inputs. The default context is three lines, and nearby edits share a hunk.
 ```sh
 nix fmt -- --ci
 nix develop --command make check
+nix develop --command make audit
 nix build --no-link
 ```
 
-With elan and a Git version that supports SHA-256 repositories on your PATH,
-`make check` also runs directly. It builds both the library/CLI and the test
-driver with `lake build --wfail`, checks for proof placeholders in `make audit`,
-runs `lake test`, and tests interoperability with `git diff` and `git apply`.
-`nix build` compiles with `--wfail`, runs `lake test` in `checkPhase`, and runs
-`leansplice --help` in `installCheckPhase`.
+`make check` builds the library, proofs, CLI, and tests with `lake build --wfail`,
+runs [leankeel](https://github.com/conao3/rust-leankeel) to reject `sorry`, custom
+or non-standard axioms, and unsafe or foreign implementations, runs `lake test`,
+and tests interoperability with `git diff` and `git apply`. `make audit` runs
+[leanassay](https://github.com/conao3/lean-leanassay), which breaks the audited
+functions in many small ways and checks that the theorems notice. Both need the
+tools of the Nix development shell; with elan alone, use `lake build` and
+`lake test`. `nix build` compiles with `--wfail`, runs `lake test` in `checkPhase`,
+and runs `leansplice --help` in `installCheckPhase`.
 
 ## Diff benchmark
 
-Diff generation trims common edges and uses Myers' shortest edit script for
-small edit distances. If the search exceeds 64 insertions and deletions, it
-pairs occurrences of each line in order and keeps the longest increasing
-chain of pairs. This avoids rescanning repeated lines; the fallback can
-produce a larger patch than a globally shortest edit script.
+![Diff throughput of leansplice and git in million input lines per second](docs/assets/benchmark.svg)
 
-Run the benchmark on the current checkout alone:
+| Input | Input lines | leansplice, million lines/s | git, million lines/s | leansplice, changed lines | git, changed lines |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `typescript.js` 5.7.3 to 5.8.3 | 397,788 | 0.75 | 3.31 | 1,628 | 1,628 |
+| `typescript.js` 5.8.3 to 5.9.3 | 399,396 | 0.69 | 3.25 | 17,146 | 17,152 |
+| `lib.dom.d.ts` 5.8.3 to 5.9.3 | 69,039 | 0.78 | 1.73 | 19,401 | 19,465 |
+
+The inputs are files of TypeScript releases from the npm registry, checked against
+SHA-256 hashes. The input lines are those of both files. Each rate is the median of
+five CLI runs on x86-64 Linux, including file reads and patch rendering, and every
+patch is applied and compared with the target first. Git is faster; the patches
+have about the same size.
+
+Diff generation trims common edges and uses Myers' shortest edit script for up to
+64 insertions and deletions. For larger changes it first matches the lines that
+occur once in each file, as patience diff does, and then matches each block between
+them with Myers' algorithm, or by pairing the occurrences of each line in order when
+the block needs more than 64 edits. The result can be larger than a shortest edit
+script.
 
 ```sh
 nix develop --command make bench
+# Compare with another build, and write the chart
+nix develop --command make bench BASELINE=/path/to/leansplice SVG=docs/assets/benchmark.svg
 ```
 
-To compare against the pre-optimization baseline commit `65aa67d` (which used
-`Lean.Diff.diff`), build that baseline CLI in a separate worktree and pass it to
-`make bench`:
+## Name
 
-```sh
-git worktree add --detach ../leansplice-baseline 65aa67d
-baseline="$(nix build path:../leansplice-baseline --no-link --print-out-paths)"
-nix develop --command make bench BASELINE="$baseline/bin/leansplice"
-```
+The name pairs `lean` with `splice`, from splicing and applying unified diffs.
 
-The benchmark times the native `diff` CLI, including file reads and patch
-rendering. It reports the median of five runs and checks the generated patch
-with strict application before timing each case.
+## License
 
-Historical comparison recorded on x86-64 Linux (Intel Xeon, Lean 4.36.0 at the
-time `65aa67d` was measured):
-
-| Input | Before (`65aa67d`) | After |
-| --- | ---: | ---: |
-| 8,000 changed records alternating with 8,000 identical separators | 21.136 s | 0.063 s |
-| 100,000 lines with three replacements | 0.313 s | 0.141 s |
-
-Licensed under Apache-2.0.
+Apache-2.0

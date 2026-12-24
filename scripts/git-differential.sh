@@ -8,6 +8,8 @@ if [[ ! -x "$splice" ]]; then
   exit 2
 fi
 
+version="$(sed -n 's/^version = "\(.*\)"$/\1/p' lakefile.toml)"
+
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 cd "$work"
@@ -18,7 +20,7 @@ check() {
   local -a git_diff_args=() git_apply_args=() splice_diff_args=()
   if [[ -n "$context" ]]; then
     git_diff_args=(-U"$context")
-    splice_diff_args=(-U "$context")
+    splice_diff_args=(-U"$context")
     if [[ "$context" == 0 ]]; then
       git_apply_args=(--unidiff-zero)
     fi
@@ -168,12 +170,43 @@ cp file ./-
 "$splice" apply -- -- ./- > result
 cmp expected result
 
-"$splice" --help > result 2> diagnostic
-grep -q '^Usage: leansplice apply' result
-test ! -s diagnostic
-"$splice" -h > result 2> diagnostic
-grep -q '^Usage: leansplice apply' result
-test ! -s diagnostic
+for option in -U0 '--unified=0' '--unified 0'; do
+  # shellcheck disable=SC2086
+  "$splice" diff $option file expected > result
+  cmp splice.patch result
+done
+
+"$splice" diff --label 'a/my file' --label=b/new file expected > labels.patch
+printf -- '--- a/my file\t\n+++ b/new\n' > expected-labels
+head -n 2 labels.patch | cmp expected-labels -
+"$splice" diff --label a/only -U 0 file expected > labels.patch
+printf -- '--- a/only\n+++ b/file\n' > expected-labels
+head -n 2 labels.patch | cmp expected-labels -
+"$splice" diff --label /dev/null --label b/created empty expected > creation.patch
+git apply --check creation.patch
+"$splice" apply creation.patch empty > result
+cmp expected result
+"$splice" diff --label a/file --label /dev/null file empty > deletion.patch
+git apply --check deletion.patch
+"$splice" apply deletion.patch file > result
+cmp empty result
+
+expect_output() {
+  local pattern="$1"
+  shift
+  "$splice" "$@" > result 2> diagnostic
+  grep -Eq -- "$pattern" result
+  test ! -s diagnostic
+}
+for option in --help -h; do
+  expect_output '^Usage: leansplice apply' "$option"
+  expect_output '^Usage: leansplice apply \[--check\]' apply "$option"
+  expect_output '^Usage: leansplice diff \[-U N\]' diff "$option"
+  expect_output '^Usage: leansplice diff \[-U N\]' diff -U 0 "$option"
+done
+for option in --version -V; do
+  expect_output "^leansplice ${version//./\\.}\$" "$option"
+done
 expect_failure 2 'expected apply or diff'
 expect_failure 2 'expected exactly two inputs' apply --check file
 expect_failure 2 'unexpected option' apply --bogus file
@@ -183,6 +216,17 @@ expect_failure 2 '-U expects a nonnegative integer' diff -U -1 file expected
 expect_failure 2 '-U expects a nonnegative integer' diff -U nope file expected
 expect_failure 2 '-U expects a nonnegative integer' diff -U 1_0 file expected
 expect_failure 2 '-U expects a nonnegative integer' diff -U
+expect_failure 2 '-U expects a nonnegative integer' diff -U-1 file expected
+expect_failure 2 '--unified expects a nonnegative integer' diff --unified
+expect_failure 2 '--unified expects a nonnegative integer' diff --unified= file expected
+expect_failure 2 '--label expects a label' diff --label
+expect_failure 2 'at most twice' diff --label a --label b --label c file expected
+expect_failure 2 'unexpected option' diff file -U0 expected
+expect_failure 2 'unexpected option' diff --bogus file expected
+expect_failure 1 'labels must be nonempty' diff --label= file expected
+expect_failure 1 'cannot both be /dev/null' diff --label /dev/null --label /dev/null empty empty
+expect_failure 1 'requires empty source text' diff --label /dev/null file expected
+expect_failure 1 'must produce empty text' diff --label a --label /dev/null file expected
 expect_failure 1 'does not match' apply --check splice.patch expected
 expect_failure 1 'does not match' apply splice.patch expected
 expect_failure 1 'leansplice:' diff nonexistent expected
