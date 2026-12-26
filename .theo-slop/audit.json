@@ -1,0 +1,48 @@
+{
+  "base": "09d0c9bd477f0a3438f8cd436bb9e4600c0a3433",
+  "stage": 1,
+  "findings": [
+    {
+      "id": "A1",
+      "category": "parser",
+      "severity": "medium",
+      "location": "Leansplice.lean:359-362,500-512",
+      "title": "Validated creation can turn into two sections",
+      "reproduce": "Take the header and hunks from diff? \"\" \"x\\n\" \"/dev/null\" \"b/x\". Set header.prelude to [\"diff --git a/x b/x\",\"new file mode 100644\",\"index 0000000..e69de29\"] and retain the hunks.",
+      "evidence": "Lean replay returned ok for validate and applied x plus LF. Parsing the rendering failed at line 4 as multi-file. parseMany returned two sections. The empty-blob prelude takes priority over the explicit labels.",
+      "suggestion": "Reject ambiguous prelude plus hunks at validation, or define a disambiguation rule. Preserve the empty Git then plain case at Tests.lean:113."
+    },
+    {
+      "id": "A2",
+      "category": "test coverage",
+      "severity": "medium",
+      "location": "Tests.lean:87-98,534-543",
+      "title": "Seeded tests repeatedly delete the entire input",
+      "reproduce": "Replay seed 42, advance once per generated line and once after each pair. Log both lengths and final seed parity.",
+      "evidence": "First lengths are (10,20), (23,16), then (31,0) for all 58 remaining small pairs. All 240 end seeds are even. Even size moduli and parity toggling force every nonempty text to end in LF.",
+      "suggestion": "Draw lengths and LF choices from independent high bits. Assert coverage of both LF states and nonempty pairs."
+    },
+    {
+      "id": "A3",
+      "category": "test coverage",
+      "severity": "low",
+      "location": "scripts/git-differential.sh:33-43,76-103",
+      "title": "Git differential generator misses LF variation and equality",
+      "reproduce": "Replay lines 76-103 from seed 17, logging lengths, final LF and equality in place of check.",
+      "evidence": "All 40 blobs have final LF. After the initial length 20, all lengths are 7, 15 or 23. The identical-input branch gets zero hits across 14 fixed and 20 seeded pairs. Separate CLI equality checks still run.",
+      "suggestion": "Add a fixed identical pair and decouple final LF and size from the low bits of the generator."
+    },
+    {
+      "id": "A4",
+      "category": "redundant validation",
+      "severity": "low",
+      "location": "Leansplice.lean:319,368-388",
+      "title": "Repeated CR checks of the same old label",
+      "reproduce": "Trace a plain --- a header with no Git prelude. The index i remains start until readLabel.",
+      "evidence": "ensureNoCR scans this line at 319, 370 and 382. The check at 382 for the old label is covered by 370 whenever the index is valid.",
+      "suggestion": "Share the checked old label while retaining checks for the new label, Git metadata and binary diagnostics."
+    }
+  ],
+  "test_removals": [],
+  "sleep_findings": []
+}

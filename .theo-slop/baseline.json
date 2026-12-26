@@ -1,0 +1,95 @@
+{
+  "base": "09d0c9bd477f0a3438f8cd436bb9e4600c0a3433",
+  "vm": "Linux x86_64, 4 CPU quota, 8192 KiB stack, Git 2.56.1, Lean 4.37.1 (flake.nix SHA-256 verified)",
+  "method": "Python subprocess.run, perf_counter_ns around launch through exit, stdout and stderr captured. Clean builds once then alternating native and shell suites five times. No lint or mutation audit.",
+  "sample_fields": [
+    "wall_ns",
+    "exit_status"
+  ],
+  "samples": {
+    "lake build --wfail": [
+      [
+        7007322101,
+        0
+      ]
+    ],
+    "lake build --wfail tests": [
+      [
+        3180491028,
+        0
+      ]
+    ],
+    ".lake/build/bin/tests": [
+      [
+        20127134,
+        0
+      ],
+      [
+        19598487,
+        0
+      ],
+      [
+        21854241,
+        0
+      ],
+      [
+        17817000,
+        0
+      ],
+      [
+        21709506,
+        0
+      ]
+    ],
+    "bash scripts/git-differential.sh": [
+      [
+        6239630866,
+        0
+      ],
+      [
+        6232294623,
+        0
+      ],
+      [
+        6435716246,
+        0
+      ],
+      [
+        6341202769,
+        0
+      ],
+      [
+        6875000747,
+        0
+      ]
+    ]
+  },
+  "repetitions": 5,
+  "combined_wall_ns": [
+    6259758000,
+    6251893110,
+    6457570487,
+    6359019769,
+    6896710253
+  ],
+  "median_combined_ns": 6359019769,
+  "total_test_ns": 32224951619,
+  "failures": 0,
+  "observed_flakes": 0,
+  "counts_per_repetition": {
+    "native_test_programs": 1,
+    "lean_assertion_helper_calls": 717,
+    "by_helper": {
+      "check": 601,
+      "malformed": 48,
+      "reject": 29,
+      "rejectFile": 39
+    },
+    "lean_examples_pairs": 64,
+    "lean_seeded_pairs": 120,
+    "git_differential_pairs": 34,
+    "git_fixed_pairs": 14,
+    "git_seeded_pairs": 20
+  },
+  "count_method": "Separate temporary Lean replay with counters at the four helper entries. Counts include loops and exclude unwrap and direct pattern guards. Git pairs count check calls only. Other CLI checks including SHA-1/256, pipe, /dev/full, stack, batch, relocation and merge also ran. Fixed seeds repeat the same inputs."
+}
