@@ -97,7 +97,62 @@ def randomText (seed size : Nat) : String × Nat := Id.run do
     if i + 1 < size || seed % 2 == 0 then text := text.push '\n'
   return (text, seed)
 
+private def testMany : IO Unit := do
+  let first := "--- a/x\n+++ b/x\n@@ -1 +1 @@\n--- old\n+++ new\n"
+  let second := "--- a/y\n+++ b/y\n@@ -1 +1 @@\n-y\n+z\n"
+  let git := "diff --git a/y b/y\n"
+  for text in [first ++ second, first ++ git ++ second] do
+    let files ← unwrap (parseMany text)
+    check "header-like edits" (← unwrap (applyMany files #["-- old\n", "y\n"]))
+      #["++ new\n", "z\n"]
+    rejectFile "atomic failure" "file 2: hunk 1" (applyMany files #["-- old\n", "wrong\n"])
+    rejectFile "arity" "expected 2" (applyMany files #["y\n"])
+  let emptyGit := "diff --git a/x b/x\nnew file mode 100644\nindex 0000000..e69de29\n"
+  let files ← unwrap (parseMany (emptyGit ++ git ++ second))
+  check "header-only Git section" (← unwrap (applyMany files #["", "y\n"])) #["", "z\n"]
+  check "empty Git followed by plain" (← unwrap (parseMany (emptyGit ++ second))).size 2
+  match parseMany ("--- a/x\n+++ b/x\n" ++ git ++ second) with
+  | .error (.parse 2 _) => pure ()
+  | _ => throw (IO.userError "missing hunk should identify the incomplete section")
+  check "empty batch" (← unwrap (applyMany (← unwrap (parseMany "")) #[])) #[]
+  match parseMany (first ++ "--- bad\nwrong\n") with
+  | .error (.parse 7 _) => pure ()
+  | _ => throw (IO.userError "expected global error at line 7")
+
+private def testRelocation : IO Unit := do
+  let p := diff "a\nx\n" "a\ny\n" (context := 0)
+  check "earlier" (← unwrap (applyRelocated p "x\n" 1)) "y\n"
+  check "later" (← unwrap (applyRelocated p "a\nb\nx\n" 1)) "a\nb\ny\n"
+  check "prefer exact" (← unwrap (applyRelocated p "x\nx\n" 1)) "x\ny\n"
+  reject "ambiguous" 1 "lines 1 and 3" (applyRelocated p "x\na\nx\n" 1)
+  reject "radius" 1 "no matching" (applyRelocated p "a\nb\nc\nx\n" 1)
+  reject "LF matters" 1 "no matching" (applyRelocated p "x" 2)
+  let two := diff "a\nb\nc\n" "A\nextra\nb\nC\n" (context := 0)
+  check "shift plus growth" (← unwrap (applyRelocated two "0\na\nb\nc\n" 1))
+    "0\nA\nextra\nb\nC\n"
+  let bad ← unwrap (parse "--- a\n+++ b\n@@ -1 +2 @@\n-x\n+y\n")
+  reject "invalid coordinates" 1 "inconsistent" (applyRelocated bad "a\nx\n" 1)
+
+private def testMerge : IO Unit := do
+  check "adjacent" (merge "a\nb\n" "A\nb\n" "a\nB\n") ⟨"A\nB\n", 0⟩
+  check "insert and delete" (merge "a\nb\nc" "a\nx\nb\nc" "a\nb\n") ⟨"a\nx\nb\n", 0⟩
+  check "shared change" (merge "a\nb\nc" "A\nb\nC" "A\nb\nc") ⟨"A\nb\nC", 0⟩
+  check "agreement" (merge "" "x" "x") ⟨"x", 0⟩
+  check "empty side" (merge "x" "" "x") ⟨"", 0⟩
+  check "simultaneous insertions" (merge "" "a" "b")
+    ⟨"<<<<<<< ours\na\n=======\nb\n>>>>>>> theirs\n", 1⟩
+  check "delete versus modify" (merge "a\nb\nc" "a\nc" "a\nB\nc")
+    ⟨"a\n<<<<<<< ours\n=======\nB\n>>>>>>> theirs\nc", 1⟩
+  check "transitive overlap" (merge "a\nb\nc\n" "A\nb\nC\n" "X\n")
+    ⟨"<<<<<<< ours\nA\nb\nC\n=======\nX\n>>>>>>> theirs\n", 1⟩
+  check "removed final LF versus append" (merge "x\n" "x" "x\ny\n")
+    ⟨"<<<<<<< ours\nx\n=======\nx\ny\n>>>>>>> theirs\n", 1⟩
+  check "two conflicts" (merge "a\nb\nc" "A\nb\nC" "X\nb\nZ").conflicts 2
+
 def main : IO Unit := do
+  testMany
+  testRelocation
+  testMerge
   let headers := "--- a/file\n+++ b/file\n"
   let replacement := headers ++ "@@ -1 +1 @@ title\n-old\n+new\n"
   let patch ← unwrap (parse replacement)

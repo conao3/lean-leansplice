@@ -2,7 +2,7 @@
   <img src="docs/assets/banner.png" alt="leansplice: unified diffs for Lean 4" width="880">
 </p>
 
-<p align="center"><strong>Parse, render, generate and strict-apply unified diffs in Lean 4</strong></p>
+<p align="center"><strong>Unified diffs and three-way text merges in Lean 4</strong></p>
 
 <p align="center">
   <a href="https://github.com/conao3/lean-leansplice/actions/workflows/ci.yml"><img src="https://github.com/conao3/lean-leansplice/actions/workflows/ci.yml/badge.svg?branch=master" alt="CI"></a>
@@ -27,8 +27,8 @@ nearby lines and applies it there, and the paths in the patch decide which files
 change. A patch for another version of a file can land in the wrong place without
 an error.
 
-leansplice applies a unified diff to one text at its exact coordinates or
-rejects it, and never writes a file:
+By default, leansplice applies a unified diff at its exact coordinates or
+rejects it. The CLI reads explicit inputs and writes only to stdout.
 
 ```sh
 nix run github:conao3/lean-leansplice -- apply change.patch old.txt
@@ -61,7 +61,7 @@ debug = true
 ```
 
 With one more line at the top of the file, GNU `patch` moves the hunk, and
-leansplice exits with status 1 and prints no text:
+leansplice by default exits with status 1 and prints no text:
 
 ```console
 $ patch moved.txt change.patch
@@ -107,6 +107,44 @@ If the patch is rejected, it prints a diagnostic to stderr and exits nonzero
 without printing partial output. `apply --check` performs the same validation but
 prints nothing on success.
 
+### Apply several sections or relocate hunks
+
+```sh
+leansplice apply --multi changes.patch old-a.txt old-b.txt
+leansplice apply --multi --check --relocate 3 changes.patch old-a.txt old-b.txt
+leansplice apply --relocate 1 change.patch moved.txt
+```
+
+With `--multi`, supply one source per patch section in order. Use an empty file
+for a creation. Header paths remain labels. The CLI validates every section
+before printing a JSON array of result strings in the same order, preserving
+line endings and representing deletions as empty strings. A failed section
+discards the whole batch and reports its one-based file and hunk numbers
+for application errors. Parse errors use line numbers across the entire patch.
+An empty batch takes no sources and returns `[]`. Use `--check` to suppress output.
+
+`--relocate N` prefers the exact offset. Otherwise it searches up to `N` lines
+in either direction from each original position, excluding already consumed
+lines. All context and removed lines must match, including final LF status.
+Multiple candidates are an error even at different distances. Insertions
+without old lines stay at their stated position. Both original ranges must
+be consistent and hunks must remain ordered. The default radius is zero.
+
+### Merge three texts
+
+```sh
+leansplice merge base.txt ours.txt theirs.txt > merged.txt
+```
+
+The merge groups overlapping edits from two zero-context diffs against the
+base. Disjoint edits combine, including adjacent replacements. Insertions at
+the same point share a region. Identical changes appear once. When both sides
+change a region differently, the CLI prints the merged text with
+`<<<<<<< ours`, `=======` and `>>>>>>> theirs` on separate lines and exits 1.
+A clean merge exits 0. Markers in the input do not affect the conflict count.
+
+### Diff options
+
 | `diff` option | Meaning |
 | --- | --- |
 | `-U N`, `-UN`, `--unified N`, `--unified=N` | Print `N` context lines, a nonnegative ASCII integer. The default is 3. |
@@ -117,9 +155,9 @@ Identical inputs produce an empty patch.
 
 Options come before the file operands. Use `-` for one stdin input per command.
 Use `--` before filenames starting with a dash, or `./-` for a literal file named
-`-`. `--help` or `-h` prints the command syntax, also after `apply` or `diff`, and
+`-`. `--help` or `-h` prints the command syntax, also after `apply`, `merge` or `diff`, and
 `--version` or `-V` prints the version. Exit status is 0 on success (including
-`diff` when the inputs differ, unlike `diff(1)`), 1 on patch, label, or I/O errors
+`diff` when the inputs differ, unlike `diff(1)`), 1 on conflicts or patch, label, or I/O errors
 (including stdout write or broken-pipe errors), and 2 for invalid arguments.
 
 Inputs are read into memory in full; callers handling untrusted data should
@@ -159,6 +197,11 @@ Core types and functions in `Leansplice`:
 - `parse : String → Except Error Patch` and `render : Patch → String`.
 - `apply : Patch → String → Except Error String` and
   `check : Patch → String → Except Error Unit`.
+- `parseMany : String → Except Error (Array Patch)` and
+  `applyMany files sources (radius := 0)`, returning `Except Error (Array String)`.
+- `applyRelocated patch source radius` returns `Except Error String`.
+- `merge base ours theirs` returns a `MergeResult` with `text : String` and
+  `conflicts : Nat`.
 - `diff`, which takes two texts and optional `oldFile`, `newFile`, and `context`
   arguments, and returns a `Patch`. Its labels are `FileLabel`s, checked at compile
   time for literals: `(oldFile := { value := "a/app.conf" })`.
@@ -181,6 +224,9 @@ those of Lean's standard library:
 
 | Theorem | Statement |
 | --- | --- |
+| `merge_base_left`, `merge_base_right`, `merge_same` | An unchanged side accepts the other side, and identical sides merge cleanly |
+| `mergeRegion_conflict_iff` | A region conflicts precisely when both sides differ from the base and each other |
+| `mergePlan_projects`, `merge_clean_sound` | The regions reconstruct all inputs and a clean result concatenates only agreed or unilateral changes |
 | `apply_diff` | `apply (diff source target …) source = .ok target` for all texts, labels, and context counts |
 | `validate_diff` | `(diff source target …).validate = .ok ()` |
 | `apply_diff?` | a patch that `diff?` returns is valid and turns its source into its target |
@@ -194,7 +240,7 @@ is tested and not proved.
 
 ## Supported patches
 
-- One file, with `---` and `+++` headers, unified hunks, and an optional standard
+- Each file has `---` and `+++` headers, unified hunks, and an optional standard
   Git text prelude for regular file modes (`100644` and `100755`). Regular mode
   changes (`old mode` / `new mode`) accompanying text hunks do not block text
   application and are omitted by `render`. Tab-separated timestamps after file
@@ -202,8 +248,8 @@ is tested and not proved.
   spaces. Labels otherwise keep their original spelling and are never used to
   look up files.
 - Line ranges may omit a count of one. Application checks both hunk
-  coordinates, all context and removal lines, and their LF status; it never
-  relocates a hunk. Bare empty lines within a hunk count as blank context.
+  coordinates, all context and removal lines, and their LF status. Relocation is
+  opt-in. Bare empty lines within a hunk count as blank context.
   Text outside the hunks is copied as-is.
 - Patch headers and markers must use LF line endings; CRs inside hunk content
   lines are kept verbatim. Any line that starts with a backslash and a space marks a
@@ -213,10 +259,9 @@ is tested and not proved.
   to and from empty text, including Git's header-only regular-file patches for
   an empty blob. That header-only form keeps the Git prelude for rendering and
   uses placeholder labels on the side with no explicit file header.
-- Out of scope: binary, multi-file, rename or copy, submodule, symbolic-link,
+- Out of scope: binary, rename or copy, submodule, symbolic-link,
   and mode-only patches; `git format-patch` headers and trailers; CRLF-delimited
-  patch headers or markers; and unquoting of Git C-escaped paths. There is no fuzz matching, three-way merge,
-  or file writing in the library.
+  patch headers or markers; and unquoting of Git C-escaped paths.
 
 ## Development
 

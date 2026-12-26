@@ -221,17 +221,17 @@ private def hasGitDiffPaths (git : String) : Bool :=
     (((git.drop 11).toString.splitOn " ").filter (!·.isEmpty)).length ≥ 2
 
 private def parseHunks (lines : Array TextLine) (start : Nat)
-    (oldFile newFile : String) : Except Error (Array Hunk) := do
+    (oldFile newFile : String) : Except Error (Array Hunk × Nat) := do
   let mut hunks := #[]
   let mut i := start
   while i < lines.size do
     let headerLine := i + 1
     let raw := lines[i]!.text
     ensureNoCR headerLine raw
+    -- Only recognize file boundaries between complete hunks.
+    if raw.startsWith "diff --git " || (!hunks.isEmpty && raw.startsWith "--- ") then break
     let some hunk := if raw.startsWith "@@ " then parseHunkHeader raw else none
-      | if raw.startsWith "diff --git " || (!hunks.isEmpty && raw.startsWith "--- ") then
-          throw (.parse headerLine "multi-file patches are not supported")
-        else if raw == "GIT binary patch" || raw.startsWith "Binary files " then
+      | if raw == "GIT binary patch" || raw.startsWith "Binary files " then
           throw (.parse headerLine "binary patches are not supported")
         else if raw == "-- " then
           throw (.parse headerLine "git format-patch trailers are not supported")
@@ -272,7 +272,7 @@ private def parseHunks (lines : Array TextLine) (start : Nat)
     if newFile == "/dev/null" && hunk.newRange != ⟨0, 0⟩ then
       throw (.parse headerLine "deletion patch hunk must have new range 0,0")
     hunks := hunks.push hunk
-  return hunks
+  return (hunks, i)
 
 private def emptyGitPatchAdding? (prelude : Array String) : Option Bool := do
   let [git, mode, index] := prelude.toList | none
@@ -310,25 +310,21 @@ def Internal.isEmptyGitPatch (header : FileHeader) : Bool :=
     | some false => header.newFile == "/dev/null" && header.oldFile != "/dev/null"
     | none => false
 
-/-- Parse an LF-delimited unified diff. Git's metadata is kept for rendering, not file I/O. -/
-def parse (patch : String) : Except Error Patch := do
-  if patch.isEmpty then return .empty
-  let lines := splitText patch
-  unless lines.back!.terminated do
-    throw (.parse lines.size "patch must end with an LF")
+private def parseSection (lines : Array TextLine) (start : Nat) :
+    Except Error (Patch × Nat) := do
   let lineAt (index : Nat) : String := (lines[index]?.map (·.text)).getD ""
-  let mut i := 0
+  let mut i := start
   let mut prelude := #[]
   let mut hadModeChange := false
-  ensureNoCR 1 lines[0]!.text
-  if lines[0]!.text.startsWith "From " then
-    throw (.parse 1 "git format-patch headers are not supported")
-  if lines[0]!.text == "GIT binary patch" || lines[0]!.text.startsWith "Binary files " then
-    throw (.parse 1 "binary patches are not supported")
-  if lines[0]!.text.startsWith "diff --git " then
-    unless hasGitDiffPaths lines[0]!.text do
-      throw (.parse 1 "malformed diff --git header")
-    prelude := prelude.push lines[0]!.text
+  ensureNoCR (start + 1) lines[start]!.text
+  if lines[start]!.text.startsWith "From " then
+    throw (.parse (start + 1) "git format-patch headers are not supported")
+  if lines[start]!.text == "GIT binary patch" || lines[start]!.text.startsWith "Binary files " then
+    throw (.parse (start + 1) "binary patches are not supported")
+  if lines[start]!.text.startsWith "diff --git " then
+    unless hasGitDiffPaths lines[start]!.text do
+      throw (.parse (start + 1) "malformed diff --git header")
+    prelude := prelude.push lines[start]!.text
     i := i + 1
     if i < lines.size then ensureNoCR (i + 1) (lineAt i)
     if (lineAt i).startsWith "new file mode " then
@@ -360,13 +356,15 @@ def parse (patch : String) : Except Error Patch := do
       (validateGitIndexLine (lineAt i)).mapError (.parse (i + 1))
       prelude := prelude.push (lineAt i)
       i := i + 1
-  if i == lines.size then
+  let atEnd := i == lines.size || (lineAt i).startsWith "diff --git "
+  if atEnd || (lineAt i).startsWith "--- " then
     if let some header := emptyGitFileHeader? prelude then
-      return .file header #[]
+      return (.file header #[], i)
+  if atEnd then
     if hadModeChange then
-      throw (.parse lines.size "mode-only patches are not supported")
+      throw (.parse i "mode-only patches are not supported")
     if prelude.size == 3 then
-      throw (.parse lines.size "header-only Git patch must add or delete an empty blob")
+      throw (.parse i "header-only Git patch must add or delete an empty blob")
   if i < lines.size then
     let next := lineAt i
     ensureNoCR (i + 1) next
@@ -397,9 +395,35 @@ def parse (patch : String) : Except Error Patch := do
   if prelude.any (·.startsWith "deleted file mode ") &&
       (newFile != "/dev/null" || oldFile == "/dev/null") then
     throw (.parse (i + 2) "deleted file mode requires +++ /dev/null and a source file header")
-  let hunks ← parseHunks lines (i + 2) oldFile newFile
-  if hunks.isEmpty then throw (.parse lines.size "expected at least one hunk")
-  return .file ⟨oldFile, newFile, prelude⟩ hunks
+  let (hunks, stop) ← parseHunks lines (i + 2) oldFile newFile
+  if hunks.isEmpty then throw (.parse stop "expected at least one hunk")
+  return (.file ⟨oldFile, newFile, prelude⟩ hunks, stop)
+
+private def patchLines (text : String) : Except Error (Array TextLine) := do
+  let lines := splitText text
+  if !lines.isEmpty && !lines.back!.terminated then
+    throw (.parse lines.size "patch must end with an LF")
+  return lines
+
+/-- Parse one file, rejecting any remaining sections. -/
+def parse (patch : String) : Except Error Patch := do
+  let lines ← patchLines patch
+  if lines.isEmpty then return .empty
+  let (file, stop) ← parseSection lines 0
+  if stop != lines.size then
+    throw (.parse (stop + 1) "multi-file patches are not supported here; use parseMany")
+  return file
+
+/-- Parse a sequence of unified or Git sections with global diagnostic line numbers. -/
+def parseMany (text : String) : Except Error (Array Patch) := do
+  let lines ← patchLines text
+  let mut files := #[]
+  let mut i := 0
+  while i < lines.size do
+    let (file, stop) ← parseSection lines i
+    files := files.push file
+    i := stop
+  return files
 
 private def renderLabel (label : String) : String :=
   if label.contains ' ' then label.push '\t' else label
@@ -865,5 +889,173 @@ def diff? (source target : String) (oldFile newFile : String) (context : Nat := 
     throw (.file "a deletion patch must produce empty text")
   return diffWith source target oldFile newFile
     (matchLines (splitText source) (splitText target)) context
+
+private def locate (input : Array TextLine) (hunk : Hunk) (cursor radius : Nat) :
+    Except String Nat := do
+  let expected := hunk.oldRange.offset
+  let old := (hunk.edits.filter (·.kind.old)).map (·.line)
+  let isMatch (i : Nat) := cursor ≤ i && i + old.size ≤ input.size &&
+    input.extract i (i + old.size) == old
+  if isMatch expected then return expected
+  if old.isEmpty then throw "cannot relocate an insertion without context"
+  let mut found := none
+  for i in [max cursor (expected - radius):min input.size (expected + radius) + 1] do
+    if isMatch i then
+      if let some other := found then
+        throw s!"ambiguous relocation: source lines {other + 1} and {i + 1} both match"
+      found := some i
+  let some offset := found
+    | throw s!"no matching old lines within {radius} lines of source line {expected + 1}"
+  return offset
+
+/-- Prefer exact coordinates, otherwise require one complete match within the radius.
+    Validate original coordinates before shifting both sides and replaying strictly. -/
+def applyRelocated (patch : Patch) (source : String) (radius : Nat) : Except Error String := do
+  if radius == 0 then return ← apply patch source
+  let .file header hunks := patch | return source
+  patch.validate
+  let input := splitText source
+  let mut adjusted := #[]
+  let mut oldEnd := 0
+  let mut newEnd := 0
+  let mut cursor := 0
+  let mut output := 0
+  for hunk in hunks do
+    let index := adjusted.size + 1
+    let old := hunk.oldRange
+    let new := hunk.newRange
+    if old.offset < oldEnd || new.offset != newEnd + (old.offset - oldEnd) then
+      throw (.apply index "overlapping or inconsistent original hunk coordinates")
+    let offset ← (locate input hunk cursor radius).mapError (.apply index)
+    let target := output + (offset - cursor)
+    adjusted := adjusted.push { hunk with
+      oldRange := .atOffset offset old.count
+      newRange := .atOffset target new.count }
+    cursor := offset + old.count
+    output := target + new.count
+    oldEnd := old.offset + old.count
+    newEnd := new.offset + new.count
+  apply (.file header adjusted) source
+
+/-- One source per section in patch order. An error exposes no partial results. -/
+def applyMany (files : Array Patch) (sources : Array String) (radius : Nat := 0) :
+    Except Error (Array String) := do
+  if files.size != sources.size then
+    throw (.file s!"expected {files.size} source texts, got {sources.size}")
+  let mut results := #[]
+  for patch in files, source in sources do
+    let result ← (applyRelocated patch source radius).mapError fun err =>
+      .file s!"file {results.size + 1}: {err}"
+    results := results.push result
+  return results
+
+/-- Merged text and the number of generated conflict blocks. -/
+structure MergeResult where
+  text : String
+  conflicts : Nat := 0
+  deriving BEq, Repr
+
+namespace Internal
+
+/-- Resolve agreement and unilateral changes, both for entire texts and for regions. -/
+def resolve (base ours theirs : String) : Option String :=
+  if ours = theirs then some ours
+  else if ours = base then some theirs
+  else if theirs = base then some ours
+  else none
+
+private def finishLine (s : String) : String :=
+  if s.isEmpty || s.endsWith "\n" then s else s ++ "\n"
+
+def mergeRegion (base ours theirs : String) : MergeResult :=
+  match resolve base ours theirs with
+  | some text => ⟨text, 0⟩
+  | none =>
+    ⟨"<<<<<<< ours\n" ++ finishLine ours ++ "=======\n" ++ finishLine theirs ++ ">>>>>>> theirs\n", 1⟩
+
+private structure Change where
+  start : Nat
+  stop : Nat
+  ours : Bool
+  replacement : Array TextLine
+  deriving Inhabited
+
+private def changes (base side : Array TextLine) (ours : Bool) : Array Change :=
+  (diffHunks base side (matchLines base side) 0).map fun h =>
+    let start := h.oldRange.offset
+    ⟨start, start + h.oldRange.count, ours, (h.edits.filter (·.kind.new)).map (·.line)⟩
+
+private def projectRegion (base : Array TextLine) (group : Array Change)
+    (start stop : Nat) (ours : Bool) : String := Id.run do
+  let mut lines := #[]
+  let mut cursor := start
+  for change in group do
+    if change.ours == ours then
+      lines := lines ++ base.extract cursor change.start ++ change.replacement
+      cursor := change.stop
+  return joinText (lines ++ base.extract cursor stop)
+
+/-- A proposed alignment of the three texts. -/
+structure Region where
+  base : String
+  ours : String
+  theirs : String
+
+def project (regions : List Region) (side : Region → String) : String :=
+  regions.foldl (fun text r => text ++ side r) ""
+
+def Region.result (r : Region) : MergeResult := mergeRegion r.base r.ours r.theirs
+
+def renderRegions (regions : List Region) : MergeResult :=
+  ⟨project regions (·.result.text), regions.foldl (fun n r => n + r.result.conflicts) 0⟩
+
+/-- Group transitively overlapping base intervals. Insertions precede replacements
+    at the same boundary and compete with other insertions at that point. -/
+def align (base ours theirs : Array TextLine) : List Region := Id.run do
+  let edits := (changes base ours true ++ changes base theirs false).qsort fun a b =>
+    a.start < b.start || (a.start == b.start && a.stop < b.stop)
+  let mut cursor := 0
+  let mut i := 0
+  let mut regions : Array Region := #[]
+  while i < edits.size do
+    let first := i
+    let start := edits[i]!.start
+    let mut stop := edits[i]!.stop
+    let mut unterminated := !canAppend edits[i]!.replacement
+    i := i + 1
+    while i < edits.size do
+      let next := edits[i]!
+      -- Appending after a removed final LF would fuse unrelated lines.
+      if next.start ≥ stop && !(start == stop && next.stop == start) &&
+          !(unterminated && next.start == stop) then break
+      unterminated := unterminated || !canAppend next.replacement
+      stop := max stop next.stop
+      i := i + 1
+    let group := edits.extract first i
+    if cursor < start then
+      let gap := joinText (base.extract cursor start)
+      regions := regions.push ⟨gap, gap, gap⟩
+    regions := regions.push ⟨joinText (base.extract start stop),
+      projectRegion base group start stop true, projectRegion base group start stop false⟩
+    cursor := stop
+  if cursor < base.size then
+    let gap := joinText (base.extract cursor base.size)
+    regions := regions.push ⟨gap, gap, gap⟩
+  return regions.toList
+
+/-- Check the alignment independently of the diff matcher. Fall back to one
+    whole-file region if any projection would lose or duplicate input. -/
+def mergePlan (base ours theirs : String) : List Region :=
+  let whole := [Region.mk base ours theirs]
+  if (resolve base ours theirs).isSome then whole else
+    let rs := align (splitText base) (splitText ours) (splitText theirs)
+    if project rs Region.base = base ∧ project rs Region.ours = ours ∧
+        project rs Region.theirs = theirs then rs else whole
+
+end Internal
+
+/-- Three-way line merge with localized conflict markers. -/
+def merge (base ours theirs : String) : MergeResult :=
+  renderRegions (mergePlan base ours theirs)
 
 end Leansplice

@@ -283,3 +283,45 @@ if [[ -c /dev/full ]]; then
 else
   printf 'SKIP: /dev/full stdout failure check (device unavailable)\n'
 fi
+
+printf 'x\n' > left
+printf 'y\n' > right
+printf 'X\n' > upper-left
+printf 'Y\n' > upper-right
+status=0
+git diff --no-index --no-color left upper-left > batch.patch || status=$?
+test "$status" -eq 1
+"$splice" diff right upper-right >> batch.patch
+"$splice" apply --multi batch.patch left right > result
+printf '["X\\n","Y\\n"]\n' > batch.expected
+cmp batch.expected result
+"$splice" apply --multi --check - left right < batch.patch > result
+test ! -s result
+expect_failure 1 'file 2: hunk 1' apply --multi batch.patch left left
+expect_failure 1 'expected 2 source texts' apply --multi batch.patch left
+printf 'extra\nx\n' > moved
+"$splice" apply --multi --relocate 1 batch.patch moved right > result
+printf '["extra\\nX\\n","Y\\n"]\n' > batch.expected
+cmp batch.expected result
+"$splice" diff left upper-left > single.patch
+printf 'extra\nx\nx\n' > ambiguous
+expect_failure 1 'ambiguous relocation' apply --check --relocate 2 single.patch ambiguous
+expect_failure 2 'nonnegative integer' apply --relocate -1 single.patch moved
+"$splice" apply --relocate 1 single.patch moved > result
+printf 'extra\nX\n' > relocated.expected
+cmp relocated.expected result
+
+printf 'x\ny\n' > base
+printf 'X\ny\n' > ours
+printf 'x\nY\n' > theirs
+"$splice" merge base ours - < theirs > result
+printf 'X\nY\n' > clean.expected
+cmp clean.expected result
+status=0
+"$splice" merge left upper-left right > result || status=$?
+test "$status" -eq 1
+printf '<<<<<<< ours\nX\n=======\ny\n>>>>>>> theirs\n' > conflict.expected
+cmp conflict.expected result
+expect_failure 2 'at most one input' merge - - right
+expect_failure 2 'expected BASE' merge left right
+printf 'CLI batch, relocation and merge checks passed\n'

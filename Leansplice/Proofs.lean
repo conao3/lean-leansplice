@@ -911,4 +911,83 @@ theorem apply_diff? (source target oldFile newFile : String) (context : Nat) (pa
         exact diffWith_ok _ _ _ _ _ _ labels (fun h => by simpa [h] using oldText)
           (fun h => by simpa [h] using newText)
 
+/-- An unchanged side accepts the other side verbatim, including its final LF. -/
+theorem merge_base_left (base theirs : String) : merge base base theirs = ⟨theirs, 0⟩ := by
+  by_cases h : base = theirs <;> simp [merge, renderRegions, mergePlan, project, Region.result, mergeRegion, resolve, h]
+
+theorem merge_base_right (base ours : String) : merge base ours base = ⟨ours, 0⟩ := by
+  by_cases h : ours = base <;> simp [merge, renderRegions, mergePlan, project, Region.result, mergeRegion, resolve, h]
+
+theorem merge_same (base side : String) : merge base side side = ⟨side, 0⟩ := by
+  simp [merge, renderRegions, mergePlan, project, Region.result, mergeRegion, resolve]
+
+/-- A conflict requires two distinct changes to the same region. -/
+theorem mergeRegion_conflict_iff (base ours theirs : String) :
+    (mergeRegion base ours theirs).conflicts = 1 ↔
+      ours ≠ theirs ∧ ours ≠ base ∧ theirs ≠ base := by
+  unfold mergeRegion resolve
+  by_cases a : ours = theirs <;> by_cases b : ours = base <;>
+    by_cases c : theirs = base <;> simp_all
+
+/-- Every clean region takes a side verbatim and preserves unilateral edits. -/
+theorem mergeRegion_clean (base ours theirs : String)
+    (h : (mergeRegion base ours theirs).conflicts = 0) :
+    (mergeRegion base ours theirs).text = if ours = base then theirs else ours := by
+  unfold mergeRegion resolve at *
+  by_cases a : ours = theirs <;> by_cases b : ours = base <;>
+    by_cases c : theirs = base <;> simp_all
+
+/-- Every merge partitions all three inputs without loss or duplication. -/
+theorem mergePlan_projects (base ours theirs : String) :
+    let rs := mergePlan base ours theirs
+    project rs Region.base = base ∧ project rs Region.ours = ours ∧
+      project rs Region.theirs = theirs := by
+  unfold mergePlan
+  dsimp only
+  split
+  · simp [project]
+  · split
+    · assumption
+    · simp [project]
+
+private theorem count_zero (rs : List Region) (n : Nat) :
+    rs.foldl (fun total r => total + r.result.conflicts) n = 0 ↔
+      n = 0 ∧ ∀ r ∈ rs, r.result.conflicts = 0 := by
+  induction rs generalizing n with
+  | nil => simp
+  | cons r rs ih => simp [ih, Nat.add_eq_zero_iff, and_assoc]
+
+/-- A clean merge is a concatenation of agreeing or one-sided edits.
+    The same partition recovers all three inputs. -/
+theorem merge_clean_sound (base ours theirs : String)
+    (h : (merge base ours theirs).conflicts = 0) :
+    ∃ rs : List Region, project rs Region.base = base ∧ project rs Region.ours = ours ∧
+      project rs Region.theirs = theirs ∧
+      (∀ r ∈ rs, r.ours = r.theirs ∨ r.ours = r.base ∨ r.theirs = r.base) ∧
+      (merge base ours theirs).text =
+        project rs (fun r => if r.ours = r.base then r.theirs else r.ours) := by
+  let rs := mergePlan base ours theirs
+  have clean := ((count_zero rs 0).mp h).2
+  obtain ⟨a, b, c⟩ := mergePlan_projects base ours theirs
+  refine ⟨rs, a, b, c, ?_, ?_⟩
+  · intro r hr
+    by_cases x : r.ours = r.theirs
+    · exact .inl x
+    by_cases y : r.ours = r.base
+    · exact .inr (.inl y)
+    by_cases z : r.theirs = r.base
+    · exact .inr (.inr z)
+    have bad : r.result.conflicts = 1 := (mergeRegion_conflict_iff ..).mpr ⟨x, y, z⟩
+    rw [clean r hr] at bad
+    contradiction
+  · change project rs (·.result.text) = _
+    have eq (f : Region → String) :
+        project rs f = (rs.map f).foldl (· ++ ·) "" := by
+      simp [project, List.foldl_map]
+    rw [eq, eq]
+    congr 1
+    apply List.map_congr_left
+    intro r hr
+    exact mergeRegion_clean _ _ _ (clean r hr)
+
 end Leansplice
