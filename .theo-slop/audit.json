@@ -1,0 +1,36 @@
+{
+  "stage": 1,
+  "base": "09d0c9bd477f0a3438f8cd436bb9e4600c0a3433",
+  "findings": [
+    {
+      "id": "A1",
+      "kind": "round-trip bug",
+      "severity": "medium",
+      "locations": ["Leansplice.lean:277-297", "Leansplice.lean:359-362", "Leansplice.lean:500-512"],
+      "input": "diff --git a/x b/x\nnew file mode 100644\nindex 0000..e69d\n--- /dev/null\n+++ b/x\n@@ -0,0 +1 @@\n+x\n",
+      "observed": "A constructed one-hunk patch validates and renders to input. parse fails at line 4 and parseMany returns two sections.",
+      "expected": "Either preserve one section or diagnose ambiguous metadata during construction validation.",
+      "verify": "Repeat the probe in audit.md and preserve the existing empty Git followed by plain test."
+    },
+    {
+      "id": "A2",
+      "kind": "test coverage",
+      "severity": "low",
+      "locations": ["Tests.lean:87-98", "Tests.lean:534-543"],
+      "observed": "Seed 42 yields requested sizes (31,0) for every index 2 through 59.",
+      "expected": "Exercise varied pairs of short texts in both directions.",
+      "verify": "Replay the seed recurrence in audit.md. Compare size histograms before changing the generator."
+    },
+    {
+      "id": "A3",
+      "kind": "duplicated validation",
+      "severity": "low",
+      "locations": ["Leansplice.lean:269-273", "Leansplice.lean:476-481"],
+      "observed": "Two implementations of the same ordered hunk checks and error strings.",
+      "expected": "Share the pure checks while keeping parse line and apply hunk diagnostics distinct.",
+      "verify": "Compare the predicates and error order, then exercise malformed and directly constructed creation and deletion hunks."
+    }
+  ],
+  "purge_candidates": [],
+  "unnecessary_sleeps": []
+}

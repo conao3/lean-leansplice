@@ -1,0 +1,147 @@
+09d0c9bd477f0a3438f8cd436bb9e4600c0a3433
+Namespace Leansplice. Source signatures, fields, constructors and instances.
+Excludes private declarations, generated helpers and the unsupported Internal namespace.
+Proof statements use open Internal.
+
+Leansplice.lean
+structure TextLine where
+  text : String
+  terminated : Bool := true
+  deriving Repr, BEq, ReflBEq, LawfulBEq, Hashable, Inhabited
+inductive EditKind where
+  | context
+  | remove
+  | add
+  deriving Repr, BEq, Inhabited
+structure Edit where
+  kind : EditKind
+  line : TextLine
+  deriving Repr, BEq, Inhabited
+structure LineRange where
+  start : Nat
+  count : Nat
+  deriving Repr, BEq, Inhabited
+structure Hunk where
+  oldRange : LineRange
+  newRange : LineRange
+  sectionHeader : Option String := none
+  edits : Array Edit
+  deriving Repr, BEq, Inhabited
+structure FileHeader where
+  oldFile : String
+  newFile : String
+  prelude : Array String := #[]
+  deriving Repr, BEq, Inhabited
+inductive Patch where
+  | empty
+  | file (header : FileHeader) (hunks : Array Hunk)
+  deriving Repr, BEq, Inhabited
+inductive Error where
+  | parse (line : Nat) (message : String)
+  | apply (hunk : Nat) (message : String)
+  | file (message : String)
+  deriving Repr, BEq, Inhabited
+def isValidLabel (label : String) : Bool
+structure FileLabel where
+  value : String
+  isNamed : (isValidLabel value && value != "/dev/null") = true := by decide
+  deriving Repr, DecidableEq
+def FileLabel.ofString? (value : String) : Option FileLabel
+instance : ToString FileLabel
+instance : ToString Error
+def EditKind.old (kind : EditKind) : Bool
+def EditKind.new (kind : EditKind) : Bool
+def LineRange.offset (range : LineRange) : Nat
+def LineRange.atOffset (offset count : Nat) : LineRange
+def parse (patch : String) : Except Error Patch
+def parseMany (text : String) : Except Error (Array Patch)
+def render : Patch → String
+def Patch.validate : Patch → Except Error Unit
+def check (patch : Patch) (source : String) : Except Error Unit
+def apply (patch : Patch) (source : String) : Except Error String
+theorem check_eq_apply_map (patch : Patch) (source : String) :
+    check patch source = (apply patch source).map (fun _ => ())
+def diff (source target : String) (oldFile : FileLabel := { value := "a/file" })
+    (newFile : FileLabel := { value := "b/file" }) (context : Nat := 3) : Patch
+def diff? (source target : String) (oldFile newFile : String) (context : Nat := 3) :
+    Except Error Patch
+def applyRelocated (patch : Patch) (source : String) (radius : Nat) : Except Error String
+def applyMany (files : Array Patch) (sources : Array String) (radius : Nat := 0) :
+    Except Error (Array String)
+structure MergeResult where
+  text : String
+  conflicts : Nat := 0
+  deriving BEq, Repr
+def merge (base ours theirs : String) : MergeResult
+Leansplice/Proofs.lean
+theorem LineRange.offset_atOffset (offset count : Nat) :
+    (LineRange.atOffset offset count).offset = offset
+theorem LineRange.count_atOffset (offset count : Nat) :
+    (LineRange.atOffset offset count).count = count
+theorem LineRange.atOffset_offset (range : LineRange) (h : range.count = 0 ∨ 0 < range.start) :
+    LineRange.atOffset range.offset range.count = range
+theorem validate_diff (source target : String) (oldFile newFile : FileLabel) (context : Nat) :
+    (diff source target oldFile newFile context).validate = .ok ()
+theorem apply_diff (source target : String) (oldFile newFile : FileLabel) (context : Nat) :
+    apply (diff source target oldFile newFile context) source = .ok target
+theorem apply_diff? (source target oldFile newFile : String) (context : Nat) (patch : Patch)
+    (h : diff? source target oldFile newFile context = .ok patch) :
+    patch.validate = .ok () ∧ apply patch source = .ok target
+theorem merge_base_left (base theirs : String) : merge base base theirs = ⟨theirs, 0⟩
+theorem merge_base_right (base ours : String) : merge base ours base = ⟨ours, 0⟩
+theorem merge_same (base side : String) : merge base side side = ⟨side, 0⟩
+theorem mergeRegion_conflict_iff (base ours theirs : String) :
+    (mergeRegion base ours theirs).conflicts = 1 ↔
+      ours ≠ theirs ∧ ours ≠ base ∧ theirs ≠ base
+theorem mergeRegion_clean (base ours theirs : String)
+    (h : (mergeRegion base ours theirs).conflicts = 0) :
+    (mergeRegion base ours theirs).text = if ours = base then theirs else ours
+theorem mergePlan_projects (base ours theirs : String) :
+    let rs := mergePlan base ours theirs
+    project rs Region.base = base ∧ project rs Region.ours = ours ∧
+      project rs Region.theirs = theirs
+theorem merge_clean_sound (base ours theirs : String)
+    (h : (merge base ours theirs).conflicts = 0) :
+    ∃ rs : List Region, project rs Region.base = base ∧ project rs Region.ours = ours ∧
+      project rs Region.theirs = theirs ∧
+      (∀ r ∈ rs, r.ours = r.theirs ∨ r.ours = r.base ∨ r.theirs = r.base) ∧
+      (merge base ours theirs).text =
+        project rs (fun r => if r.ours = r.base then r.theirs else r.ours)
+
+CLI (Main.lean)
+version 0.2.0
+
+applyUsage
+Usage: leansplice apply [--check] [--relocate N] [--multi] [--] PATCH FILE...
+
+Apply at exact coordinates by default.
+
+  --multi     print a JSON array, one source per section in order
+  --relocate N  allow a unique match within N lines
+  --check     check the patch and print nothing
+  -h, --help  print this help
+
+diffUsage
+Usage: leansplice diff [-U N] [--label LABEL [--label LABEL]] [--] OLD NEW
+
+Print a unified diff that turns OLD into NEW.
+
+  -U N, -UN, --unified N, --unified=N
+                 print N context lines (default 3)
+  --label LABEL, --label=LABEL
+                 name OLD, or NEW when repeated, in the file headers
+                 (defaults a/file and b/file); /dev/null marks a missing file
+  -h, --help     print this help
+
+mergeUsage
+Usage: leansplice merge [--] BASE OURS THEIRS
+Print the merged text. Conflicts have markers and exit status 1.
+
+usage
+Usage: leansplice apply [--check] [--relocate N] [--multi] [--] PATCH FILE...
+       leansplice diff [-U N] [--label LABEL [--label LABEL]] [--] OLD NEW
+       leansplice merge [--] BASE OURS THEIRS
+       leansplice [apply | diff | merge] --help | -h
+       leansplice --version | -V
+Use - to read one input from stdin. Use ./- for a file named -.
+Exit 0 success including changed diff, 1 conflict or data/IO error, 2 usage error.

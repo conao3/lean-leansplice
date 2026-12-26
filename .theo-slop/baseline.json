@@ -1,0 +1,72 @@
+{
+  "base": "09d0c9bd477f0a3438f8cd436bb9e4600c0a3433",
+  "environment": "Linux x86_64, Lean 4.37.1, Git 2.56.1, stack 8192 KiB",
+  "method": "Sequential process wall time via perf_counter_ns, prebuilt binaries, captured output. Excludes build, lint and mutation audit.",
+  "native_driver_count": 1,
+  "assertions_per_driver_by_helper": {
+    "check": 601,
+    "rejectFile": 39,
+    "reject": 29,
+    "malformed": 48
+  },
+  "assertions_per_driver": 717,
+  "count_method": "Static calls to named assertion helpers in Tests.lean expanded by loop trip counts. Excludes unwrap and direct pattern checks.",
+  "git_script_count": 1,
+  "git_check_cases_per_script": 34,
+  "git_count_method": "14 named and 20 seeded check calls, plus uncounted CLI and stack checks.",
+  "runs": [
+    {
+      "wall_seconds": {
+        ".lake/build/bin/tests": 0.021460107,
+        "bash scripts/git-differential.sh": 6.293105056
+      },
+      "exit_codes": [
+        0,
+        0
+      ]
+    },
+    {
+      "wall_seconds": {
+        ".lake/build/bin/tests": 0.021648979,
+        "bash scripts/git-differential.sh": 9.22206739
+      },
+      "exit_codes": [
+        0,
+        0
+      ]
+    },
+    {
+      "wall_seconds": {
+        ".lake/build/bin/tests": 0.036732391,
+        "bash scripts/git-differential.sh": 8.890796652
+      },
+      "exit_codes": [
+        0,
+        0
+      ]
+    },
+    {
+      "wall_seconds": {
+        ".lake/build/bin/tests": 0.027064869,
+        "bash scripts/git-differential.sh": 7.729471347
+      },
+      "exit_codes": [
+        0,
+        0
+      ]
+    },
+    {
+      "wall_seconds": {
+        ".lake/build/bin/tests": 0.024062627,
+        "bash scripts/git-differential.sh": 6.850342895
+      },
+      "exit_codes": [
+        0,
+        0
+      ]
+    }
+  ],
+  "flakes_observed": 0,
+  "failures": 0,
+  "repetitions": 5
+}
