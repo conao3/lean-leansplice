@@ -24,13 +24,13 @@
     },
     {
       "id": "A3",
-      "category": "test coverage",
+      "category": "redundant validation",
       "severity": "low",
-      "location": "scripts/git-differential.sh:33-43,76-103",
-      "title": "Git differential generator misses LF variation and equality",
-      "reproduce": "Replay lines 76-103 from seed 17, logging lengths, final LF and equality in place of check.",
-      "evidence": "All 40 blobs have final LF. After the initial length 20, all lengths are 7, 15 or 23. The identical-input branch gets zero hits across 14 fixed and 20 seeded pairs. Separate CLI equality checks still run.",
-      "suggestion": "Add a fixed identical pair and decouple final LF and size from the low bits of the generator."
+      "location": "Leansplice.lean:269-273,476-481",
+      "title": "Parser repeats missing-side range validation",
+      "reproduce": "Compare parseHunks and validateFileHunk after validateHunk.",
+      "evidence": "Both check creation old range and deletion new range against (0,0) with identical order and messages.",
+      "suggestion": "Share pure checks while keeping parse line and apply hunk diagnostics distinct."
     },
     {
       "id": "A4",
@@ -41,6 +41,16 @@
       "reproduce": "Trace a plain --- a header with no Git prelude. The index i remains start until readLabel.",
       "evidence": "ensureNoCR scans this line at 319, 370 and 382. The check at 382 for the old label is covered by 370 whenever the index is valid.",
       "suggestion": "Share the checked old label while retaining checks for the new label, Git metadata and binary diagnostics."
+    },
+    {
+      "id": "A5",
+      "category": "test coverage",
+      "severity": "low",
+      "location": "scripts/git-differential.sh:33-43,76-103",
+      "title": "Git differential generator misses LF variation and equality",
+      "reproduce": "Replay lines 76-103 from seed 17, logging lengths, final LF and equality in place of check.",
+      "evidence": "All 40 blobs have final LF. After the initial length 20, all lengths are 7, 15 or 23. The identical-input branch gets zero hits across 14 fixed and 20 seeded pairs. Separate CLI equality checks still run.",
+      "suggestion": "Add a fixed identical pair and decouple final LF and size from the low bits of the generator."
     }
   ],
   "test_removals": [],
