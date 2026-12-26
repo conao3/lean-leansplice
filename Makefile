@@ -12,7 +12,7 @@ lint: build
 .PHONY: check
 check: lint
 	lake build --wfail tests
-	lake test
+	.lake/build/bin/tests
 	bash scripts/git-differential.sh
 
 .PHONY: audit

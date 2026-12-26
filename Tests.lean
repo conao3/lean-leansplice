@@ -94,7 +94,7 @@ def randomText (seed size : Nat) : String × Nat := Id.run do
   for i in [:size] do
     seed := randomStep seed
     text := text ++ alphabet[(seed / 256) % alphabet.size]!
-    if i + 1 < size || seed % 2 == 0 then text := text.push '\n'
+    if i + 1 < size || seed >>> 31 == 0 then text := text.push '\n'
   return (text, seed)
 
 private def testMany : IO Unit := do
@@ -181,6 +181,13 @@ def main : IO Unit := do
     ("empty deletion", emptyDeletion, "deletion patch must produce empty text")
   ] do
     let emptyPatch ← unwrap (parse text)
+    let .file header _ := emptyPatch | throw (IO.userError "expected empty Git file patch")
+    let (source, target) := if header.oldFile == "/dev/null" then ("", "x\n") else ("x\n", "")
+    let .file _ hunks ← unwrap (diff? source target header.oldFile header.newFile)
+      | throw (IO.userError "expected a nonempty diff")
+    let inconsistent := Patch.file header hunks
+    rejectFile s!"{name} with hunks" "cannot contain hunks" inconsistent.validate
+    rejectFile s!"{name} with hunks cannot apply" "cannot contain hunks" (apply inconsistent source)
     check s!"{name} validates" (← unwrap emptyPatch.validate) ()
     check s!"{name} preserves Git metadata" (render emptyPatch) text
     check s!"{name} applies to empty text" (← unwrap (apply emptyPatch "")) ""
@@ -532,13 +539,23 @@ def main : IO Unit := do
   check "repeated separator round trip" (← unwrap (apply repeated source)) target
   check "repeated separators stay in context" (countContextPrefix repeated "---") 2048
   let mut seed := 42
+  let mut endings := #[]
+  let mut sizes := #[]
   for i in [:120] do
     let size := if i < 60 then 32 else 150
-    let (source, next) := randomText seed (seed % size)
-    let (target, next) := randomText next (next % size)
+    -- Draw sizes from high bits and advance even for zero-length texts.
+    let oldSize := (seed >>> 16) % size
+    let (source, next) := randomText (randomStep seed) oldSize
+    let newSize := (next >>> 16) % size
+    let (target, next) := randomText (randomStep next) newSize
+    sizes := sizes.push (oldSize, newSize)
+    for text in [source, target] do
+      unless text.isEmpty do endings := endings.push (text.endsWith "\n")
     seed := randomStep next
     let generated := diff source target (context := i % 5)
     check s!"random validate {i}" (← unwrap generated.validate) ()
     let reparsed ← unwrap (parse (render generated))
     check s!"random round trip {i}" (← unwrap (apply reparsed source)) target
+  check "random texts cover both LF states" (endings.contains true && endings.contains false) true
+  check "small random pairs vary" (decide ((sizes.extract 0 60).toList.eraseDups.length > 30)) true
   IO.println "Leansplice golden and round-trip tests passed."

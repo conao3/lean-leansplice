@@ -57,6 +57,7 @@ check() {
   printf 'Git interoperability: %s\n' "$name"
 }
 
+check identical $'same\nlast' $'same\nlast'
 check replacement $'before\nold\nafter\n' $'before\nnew\nafter\n'
 check both-no-final-lf $'before\nold' $'before\nnew'
 check add-final-lf $'before\nsame' $'before\nsame\n'
@@ -82,7 +83,7 @@ gen_random_blob() {
     seed=$(( (1664525 * seed + 1013904223) % 4294967296 ))
     idx=$(( (seed / 256) % ${#alphabet[@]} ))
     out+="${alphabet[$idx]}"
-    if (( i + 1 < count || seed % 2 == 0 )); then
+    if (( i + 1 < count || (seed >> 31) == 0 )); then
       out+=$'\n'
     fi
   done
@@ -91,11 +92,11 @@ gen_random_blob() {
 
 for ((case_idx = 0; case_idx < 20; case_idx++)); do
   seed=$(( (1664525 * seed + 1013904223) % 4294967296 ))
-  old_lines=$(( seed % 24 ))
+  old_lines=$(( (seed >> 16) % 24 ))
   gen_random_blob "$old_lines"
   rand_old="$RANDOM_BLOB"
   seed=$(( (1664525 * seed + 1013904223) % 4294967296 ))
-  new_lines=$(( seed % 24 ))
+  new_lines=$(( (seed >> 16) % 24 ))
   gen_random_blob "$new_lines"
   rand_new="$RANDOM_BLOB"
   ctx=$(( case_idx % 4 ))

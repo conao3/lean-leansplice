@@ -68,7 +68,7 @@
   - `nix develop --command make check` and `nix develop --command make audit` run
     the full verification suite.
   - `nix build --no-link` builds the distributable package with `--wfail`, runs
-    `lake test` in `checkPhase`, and runs `leansplice --help` in
+    `.lake/build/bin/tests` in `checkPhase`, and runs `leansplice --help` in
     `installCheckPhase`.
   - `.github/workflows/ci.yml` runs on `ubuntu-latest` for pushes and pull
     requests; `.github/workflows/ci-macos.yml` runs on `macos-latest` on schedule

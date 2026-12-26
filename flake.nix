@@ -141,7 +141,7 @@
             checkPhase = ''
               runHook preCheck
               lake build --wfail tests
-              lake test
+              .lake/build/bin/tests
               runHook postCheck
             '';
             installPhase = ''

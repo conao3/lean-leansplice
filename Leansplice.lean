@@ -509,6 +509,9 @@ def Internal.validateFilePatch (header : FileHeader) (hunks : Array Hunk) :
     throw (.file "deleted file mode requires +++ /dev/null and a source file header")
   if hunks.isEmpty && !isEmptyGitPatch header then
     throw (.file "expected at least one hunk")
+  -- The parser consumes an empty-blob prelude as a complete file section.
+  if !hunks.isEmpty && !header.prelude.isEmpty && isEmptyGitPatch header then
+    throw (.file "empty Git file patch cannot contain hunks")
   validateHunks header 1 hunks.toList
 
 /-- Validate labels, Git metadata, section headers, hunk counts, and `/dev/null` invariants before rendering or applying a constructed patch. -/
@@ -895,7 +898,7 @@ private def locate (input : Array TextLine) (hunk : Hunk) (cursor radius : Nat) 
   let expected := hunk.oldRange.offset
   let old := (hunk.edits.filter (·.kind.old)).map (·.line)
   let isMatch (i : Nat) := cursor ≤ i && i + old.size ≤ input.size &&
-    input.extract i (i + old.size) == old
+    (old.isEmpty || input[i]! == old[0]!) && input.extract i (i + old.size) == old
   if isMatch expected then return expected
   if old.isEmpty then throw "cannot relocate an insertion without context"
   let mut found := none
